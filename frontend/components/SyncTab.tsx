@@ -182,6 +182,7 @@ function SyncTab({
         const analysis = await invoke<SyncAnalysis>("analyze_full_sync", {
           texturesDir,
           githubToken,
+          lastSyncCommit,
         });
 
         // Check if there are files that will be replaced or deleted
