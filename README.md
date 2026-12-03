@@ -69,6 +69,7 @@ Both modes will:
 - Delete files that were removed from the project
 - Preserve your disabled textures (dash-prefixed files)
 - Never touch your `user-customs` folder
+- Never touch files the mod did not put there, such as the emulator's own `dumps` folder or a texture folder you added yourself
 
 <img src="assets/screenshot-sync.jpg" alt="Screenshot of post-install sync screen." width="400">
 

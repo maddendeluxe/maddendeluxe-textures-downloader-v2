@@ -2,7 +2,7 @@ use crate::config::{REPO_NAME, REPO_OWNER, SLUS_FOLDER, SPARSE_PATH};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tauri::{Emitter, Window};
@@ -206,80 +206,42 @@ fn is_junk_file(name: &str) -> bool {
     false
 }
 
-/// Recursively remove empty directories (and OS junk files)
-/// Does not remove the root directory itself, only empty subdirectories
-fn cleanup_empty_directories(root: &Path, window: &Window) -> u32 {
-    cleanup_empty_directories_recursive(root, true, window)
-}
-
-fn cleanup_empty_directories_recursive(dir: &Path, is_root: bool, window: &Window) -> u32 {
+/// After a sync removed or moved a file out of a folder, remove that folder if
+/// nothing is left in it but OS junk files, then its parent the same way, and so
+/// on up to (but never including) the game's texture folder.
+///
+/// Only folders the sync itself just emptied are touched. Folders the pack does
+/// not own (the emulator's `dumps`, the player's own folders) are never visited,
+/// even when they are empty or hold hidden files.
+fn remove_emptied_folders(slus_path: &Path, removed_file: &Path) -> u32 {
     let mut removed = 0;
-
-    if !dir.is_dir() {
-        return 0;
-    }
-
-    // Get all entries in this directory
-    let entries: Vec<_> = match fs::read_dir(dir) {
-        Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
-        Err(e) => {
-            let _ = window.emit("sync-progress", SyncProgressPayload {
-                stage: "cleanup".to_string(),
-                message: format!("Error reading dir {:?}: {}", dir, e),
-                current: None,
-                total: None,
-            });
-            return 0;
-        }
+    let mut dir = match removed_file.parent() {
+        Some(parent) => parent.to_path_buf(),
+        None => return 0,
     };
 
-    // First, recurse into subdirectories
-    for entry in &entries {
-        let path = entry.path();
-        if path.is_dir() {
-            removed += cleanup_empty_directories_recursive(&path, false, window);
+    while dir != slus_path && dir.starts_with(slus_path) {
+        let entries: Vec<_> = match fs::read_dir(&dir) {
+            Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
+            Err(_) => break,
+        };
+        let only_junk = entries.iter().all(|entry| {
+            entry.path().is_file() && entry.file_name().to_str().map_or(false, is_junk_file)
+        });
+        if !only_junk {
+            break;
         }
-    }
-
-    // Don't remove the root directory itself
-    if is_root {
-        return removed;
-    }
-
-    // Remove hidden/junk files from this directory
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if is_junk_file(name) {
-                        let _ = fs::remove_file(&path);
-                    }
-                }
-            }
+        for entry in &entries {
+            let _ = fs::remove_file(entry.path());
         }
-    }
-
-    // Now check if this directory is empty (re-read after junk file removal)
-    let remaining: Vec<_> = match fs::read_dir(dir) {
-        Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
-        Err(_) => return removed,
-    };
-
-    if remaining.is_empty() {
-        match fs::remove_dir(dir) {
-            Ok(_) => {
-                removed += 1;
-            }
-            Err(e) => {
-                let _ = window.emit("sync-progress", SyncProgressPayload {
-                    stage: "cleanup".to_string(),
-                    message: format!("Failed to remove {:?}: {}", dir, e),
-                    current: None,
-                    total: None,
-                });
-            }
+        if fs::remove_dir(&dir).is_err() {
+            break;
         }
+        removed += 1;
+        dir = match dir.parent() {
+            Some(parent) => parent.to_path_buf(),
+            None => break,
+        };
     }
 
     removed
@@ -345,6 +307,110 @@ fn get_enabled_path(path: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// The folder part of a relative path ("" for a file directly in the game's texture folder)
+fn parent_folder(path: &str) -> &str {
+    path.rfind('/').map_or("", |pos| &path[..pos])
+}
+
+/// What the texture pack owns inside the game's texture folder.
+///
+/// The game's texture folder also holds files the pack never put there: the
+/// emulator writes its texture dumps into `dumps/`, and players add their own
+/// folders of replacements. A sync may only remove a file the pack put there.
+struct PackOwnership {
+    /// Every folder the pack has now: each parent folder of each file it ships
+    /// ("" is the game's texture folder itself).
+    folders: HashSet<String>,
+    /// The files the pack shipped at the version the player last synced to, when known.
+    previous_files: Option<HashSet<String>>,
+}
+
+impl PackOwnership {
+    fn new(remote_files: &HashMap<String, String>, previous_files: Option<HashSet<String>>) -> Self {
+        let mut folders = HashSet::new();
+        folders.insert(String::new());
+        for path in remote_files.keys() {
+            let mut folder = parent_folder(path);
+            // A folder already recorded means its parents are recorded too.
+            while folders.insert(folder.to_string()) {
+                folder = parent_folder(folder);
+            }
+        }
+        PackOwnership { folders, previous_files }
+    }
+
+    /// Whether the pack put this local file there: it sits in a folder the pack
+    /// has, or the pack shipped it (or the file it is a disabled copy of) at the
+    /// version the player last synced to.
+    fn put_there(&self, local_path: &str) -> bool {
+        if self.folders.contains(parent_folder(local_path)) {
+            return true;
+        }
+        if let Some(previous) = &self.previous_files {
+            if previous.contains(local_path) {
+                return true;
+            }
+            if let Some(enabled_path) = get_enabled_path(local_path) {
+                return previous.contains(&enabled_path);
+            }
+        }
+        false
+    }
+}
+
+/// Choose the local files a sync deletes: files the pack put there that the
+/// repository no longer has. Files the pack never owned are never chosen.
+///
+/// A disabled (dash-prefixed) copy of a repository file is kept. When
+/// `drop_disabled_if_enabled_present` is set, a disabled copy is deleted if the
+/// enabled file is also present locally (the enabled one takes precedence).
+fn select_files_to_delete(
+    local_files: &HashMap<String, String>,
+    remote_files: &HashMap<String, String>,
+    ownership: &PackOwnership,
+    drop_disabled_if_enabled_present: bool,
+) -> Vec<String> {
+    let mut files_to_delete: Vec<String> = Vec::new();
+
+    for local_path in local_files.keys() {
+        if should_skip_path(local_path) {
+            continue;
+        }
+
+        // First, check if the exact local path exists in remote
+        // (handles files like "-.png" that are actual repo files with dash in name)
+        if remote_files.contains_key(local_path) {
+            continue;
+        }
+
+        // Never delete what the pack did not put there (emulator dumps, the player's own folders)
+        if !ownership.put_there(local_path) {
+            continue;
+        }
+
+        // If this looks like a disabled file (dash prefix), check if enabled version exists
+        if is_disabled_filename(get_filename(local_path)) {
+            if let Some(enabled_path) = get_enabled_path(local_path) {
+                // If enabled version exists LOCALLY, delete the disabled version
+                // (having both doesn't make sense - enabled takes precedence)
+                if drop_disabled_if_enabled_present && local_files.contains_key(&enabled_path) {
+                    files_to_delete.push(local_path.clone());
+                    continue;
+                }
+                // If enabled version exists in remote (but not locally), keep disabled version
+                if remote_files.contains_key(&enabled_path) {
+                    continue; // This is a user-disabled version of a repo file
+                }
+            }
+        }
+
+        // File doesn't exist in remote (neither exact path nor enabled version)
+        files_to_delete.push(local_path.clone());
+    }
+
+    files_to_delete
 }
 
 /// Build request with optional auth token
@@ -503,15 +569,61 @@ async fn fetch_github_tree(token: &Option<String>) -> Result<(HashMap<String, St
 
     // First get the latest commit SHA
     let commit_sha = get_latest_commit_with_token(token).await?;
+    let file_map = fetch_github_tree_at(&client, &commit_sha, token).await?;
 
+    Ok((file_map, commit_sha))
+}
+
+/// Fetch the files under the sparse path at a given commit
+async fn fetch_github_tree_at(client: &Client, commit_sha: &str, token: &Option<String>) -> Result<HashMap<String, String>, String> {
     // Navigate to the SPARSE_PATH subtree to avoid fetching the entire repo
-    let subtree_sha = get_subtree_sha(&client, &commit_sha, SPARSE_PATH, token).await?;
+    let subtree_sha = get_subtree_sha(client, commit_sha, SPARSE_PATH, token).await?;
 
     // Now fetch all files from this subtree
     let mut file_map: HashMap<String, String> = HashMap::new();
-    fetch_tree_files_recursive(&client, &subtree_sha, "", &mut file_map, token).await?;
+    fetch_tree_files_recursive(client, &subtree_sha, "", &mut file_map, token).await?;
 
-    Ok((file_map, commit_sha))
+    Ok(file_map)
+}
+
+/// Work out what the pack owns locally: the folders it has now, plus the files it
+/// shipped at the version the player last synced to (fetched only when that
+/// version differs from the latest one). If that version cannot be read, files in
+/// folders the pack no longer has are kept rather than guessed at.
+async fn pack_ownership(
+    remote_files: &HashMap<String, String>,
+    latest_commit: &str,
+    last_sync_commit: Option<&str>,
+    token: &Option<String>,
+    window: &Window,
+) -> PackOwnership {
+    let previous_files = match last_sync_commit {
+        Some(last) if last != latest_commit => {
+            let _ = window.emit("sync-progress", SyncProgressPayload {
+                stage: "fetching".to_string(),
+                message: "Fetching the file list of your last synced version...".to_string(),
+                current: None,
+                total: None,
+            });
+            match fetch_github_tree_at(&Client::new(), last, token).await {
+                Ok(files) => Some(files.into_keys().collect()),
+                Err(e) => {
+                    let _ = window.emit("sync-progress", SyncProgressPayload {
+                        stage: "fetching".to_string(),
+                        message: format!(
+                            "Could not read your last synced version ({}); files in folders the pack no longer has will be kept",
+                            e
+                        ),
+                        current: None,
+                        total: None,
+                    });
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    PackOwnership::new(remote_files, previous_files)
 }
 
 /// GitHub Compare API file limit
@@ -566,21 +678,24 @@ fn build_local_file_map(textures_dir: &Path) -> Result<HashMap<String, String>, 
     Ok(file_map)
 }
 
-/// Count local files quickly (no SHA computation)
-fn count_local_files(textures_dir: &Path) -> Result<usize, String> {
+/// Count local files quickly (no SHA computation). Only files in folders the pack
+/// has are counted, so the emulator's dumps and the player's own folders do not
+/// make the count disagree with the repository. OS junk files are not counted.
+fn count_local_files(textures_dir: &Path, ownership: &PackOwnership) -> Result<usize, String> {
     let slus_path = textures_dir.join(SLUS_FOLDER);
     if !slus_path.exists() {
         return Err(format!("{} folder not found", SLUS_FOLDER));
     }
 
     let mut count = 0;
-    count_local_files_recursive(&slus_path, &slus_path, &mut count)?;
+    count_local_files_recursive(&slus_path, &slus_path, ownership, &mut count)?;
     Ok(count)
 }
 
 fn count_local_files_recursive(
     base_path: &Path,
     current_path: &Path,
+    ownership: &PackOwnership,
     count: &mut usize,
 ) -> Result<(), String> {
     let entries = fs::read_dir(current_path)
@@ -590,15 +705,15 @@ fn count_local_files_recursive(
         let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
         let path = entry.path();
 
-        // Skip hidden files
+        // Skip hidden files and OS junk files
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if name.starts_with('.') {
+            if is_junk_file(name) {
                 continue;
             }
         }
 
         if path.is_dir() {
-            count_local_files_recursive(base_path, &path, count)?;
+            count_local_files_recursive(base_path, &path, ownership, count)?;
         } else if path.is_file() {
             let relative_path = path
                 .strip_prefix(base_path)
@@ -608,8 +723,8 @@ fn count_local_files_recursive(
 
             let relative_path = relative_path.replace('\\', "/");
 
-            // Skip user-customs
-            if should_skip_path(&relative_path) {
+            // Skip user-customs, and anything the pack did not put there
+            if should_skip_path(&relative_path) || !ownership.put_there(&relative_path) {
                 continue;
             }
 
@@ -828,10 +943,8 @@ async fn run_incremental_sync(
                         .map_err(|e| format!("Failed to delete {}: {}", relative_path, e))?;
                     deleted += 1;
 
-                    // Try to remove empty parent directories
-                    if let Some(parent) = local_path.parent() {
-                        let _ = fs::remove_dir(parent);
-                    }
+                    // Remove the folders this left empty
+                    remove_emptied_folders(&slus_path, &local_path);
                 }
             }
             "renamed" => {
@@ -859,10 +972,8 @@ async fn run_incremental_sync(
                                 .map_err(|e| format!("Failed to rename {}: {}", old_rel_path, e))?;
                             renamed += 1;
 
-                            // Try to remove empty old parent directories
-                            if let Some(parent) = old_local_path.parent() {
-                                let _ = fs::remove_dir(parent);
-                            }
+                            // Remove the old folders this left empty
+                            remove_emptied_folders(&slus_path, &old_local_path);
                         } else {
                             // Old file doesn't exist locally, download the new one
                             let dest = slus_path.join(&relative_path);
@@ -900,6 +1011,7 @@ async fn run_incremental_sync(
 /// Run full sync (compare all files)
 async fn run_full_sync(
     textures_dir: &str,
+    last_sync_commit: Option<&str>,
     token: &Option<String>,
     window: &Window,
 ) -> Result<SyncResult, String> {
@@ -1001,39 +1113,9 @@ async fn run_full_sync(
         files_to_download.push((path.clone(), false));
     }
 
-    // Determine files to delete (in local but not in remote)
-    let mut files_to_delete: Vec<String> = Vec::new();
-
-    for local_path in local_files.keys() {
-        if should_skip_path(local_path) {
-            continue;
-        }
-
-        // First, check if the exact local path exists in remote
-        // (handles files like "-.png" that are actual repo files with dash in name)
-        if remote_files.contains_key(local_path) {
-            continue;
-        }
-
-        // If this looks like a disabled file (dash prefix), check if enabled version exists
-        if is_disabled_filename(get_filename(local_path)) {
-            if let Some(enabled_path) = get_enabled_path(local_path) {
-                // If enabled version exists LOCALLY, delete the disabled version
-                // (having both doesn't make sense - enabled takes precedence)
-                if local_files.contains_key(&enabled_path) {
-                    files_to_delete.push(local_path.clone());
-                    continue;
-                }
-                // If enabled version exists in remote (but not locally), keep disabled version
-                if remote_files.contains_key(&enabled_path) {
-                    continue; // This is a user-disabled version of a repo file
-                }
-            }
-        }
-
-        // File doesn't exist in remote (neither exact path nor enabled version)
-        files_to_delete.push(local_path.clone());
-    }
+    // Determine files to delete (files the pack put there that it no longer has)
+    let ownership = pack_ownership(&remote_files, &commit_sha, last_sync_commit, token, window).await;
+    let files_to_delete = select_files_to_delete(&local_files, &remote_files, &ownership, true);
 
     let download_count = files_to_download.len() as u32;
     let delete_count = files_to_delete.len() as u32;
@@ -1084,9 +1166,7 @@ async fn run_full_sync(
                 .map_err(|e| format!("Failed to delete {}: {}", path, e))?;
             deleted += 1;
 
-            if let Some(parent) = file_path.parent() {
-                let _ = fs::remove_dir(parent);
-            }
+            remove_emptied_folders(&slus_path, &file_path);
         }
     }
 
@@ -1111,6 +1191,7 @@ async fn run_full_sync(
 pub async fn run_verification_scan(
     textures_dir: String,
     github_token: Option<String>,
+    last_sync_commit: Option<String>,
     window: Window,
 ) -> Result<VerificationResult, String> {
     let textures_path = PathBuf::from(&textures_dir);
@@ -1123,7 +1204,7 @@ pub async fn run_verification_scan(
     });
 
     // Fetch full repo tree
-    let (remote_files, _) = fetch_github_tree(&github_token).await?;
+    let (remote_files, commit_sha) = fetch_github_tree(&github_token).await?;
 
     // Count remote files excluding user-customs and hidden files
     let remote_file_count = remote_files.keys().filter(|p| !should_skip_path(p)).count();
@@ -1196,32 +1277,9 @@ pub async fn run_verification_scan(
         });
     }
 
-    // Find files that need to be deleted (local but not in repo)
-    let mut files_to_delete: Vec<String> = Vec::new();
-
-    for local_path in local_files.keys() {
-        if should_skip_path(local_path) {
-            continue;
-        }
-
-        // First, check if the exact local path exists in remote
-        // (handles files like "-.png" that are actual repo files with dash in name)
-        if remote_files.contains_key(local_path) {
-            continue;
-        }
-
-        // If this looks like a disabled file (dash prefix), check if enabled version exists
-        if is_disabled_filename(get_filename(local_path)) {
-            if let Some(enabled_path) = get_enabled_path(local_path) {
-                if remote_files.contains_key(&enabled_path) {
-                    continue; // This is a user-disabled version of a repo file
-                }
-            }
-        }
-
-        // File doesn't exist in remote (neither exact path nor enabled version)
-        files_to_delete.push(local_path.clone());
-    }
+    // Find files that need to be deleted (files the pack put there that it no longer has)
+    let ownership = pack_ownership(&remote_files, &commit_sha, last_sync_commit.as_deref(), &github_token, &window).await;
+    let files_to_delete = select_files_to_delete(&local_files, &remote_files, &ownership, false);
 
     let has_discrepancies = !files_to_download.is_empty() || !files_to_delete.is_empty();
 
@@ -1258,6 +1316,7 @@ pub async fn apply_verification_fixes(
 
     let mut downloaded: u32 = 0;
     let mut deleted: u32 = 0;
+    let mut dirs_removed: u32 = 0;
 
     // Download missing/mismatched files
     if !files_to_download.is_empty() {
@@ -1305,22 +1364,11 @@ pub async fn apply_verification_fixes(
                     .map_err(|e| format!("Failed to delete {}: {}", path, e))?;
                 deleted += 1;
 
-                if let Some(parent) = file_path.parent() {
-                    let _ = fs::remove_dir(parent);
-                }
+                dirs_removed += remove_emptied_folders(&slus_path, &file_path);
             }
         }
     }
 
-    // Clean up empty directories
-    let _ = window.emit("sync-progress", SyncProgressPayload {
-        stage: "verifying".to_string(),
-        message: "Cleaning up empty directories...".to_string(),
-        current: None,
-        total: None,
-    });
-
-    let dirs_removed = cleanup_empty_directories(&slus_path, &window);
     let _ = window.emit("sync-progress", SyncProgressPayload {
         stage: "verifying".to_string(),
         message: format!("Removed {} empty directories", dirs_removed),
@@ -1348,7 +1396,7 @@ pub async fn run_sync(
     window: Window,
 ) -> Result<SyncResult, String> {
     let result = if full_sync || last_sync_commit.is_none() {
-        run_full_sync(&textures_dir, &github_token, &window).await?
+        run_full_sync(&textures_dir, last_sync_commit.as_deref(), &github_token, &window).await?
     } else {
         // Try incremental sync, fall back to full sync if it fails (e.g., commit not found or too many changes)
         match run_incremental_sync(&textures_dir, last_sync_commit.as_ref().unwrap(), &github_token, &window).await {
@@ -1360,7 +1408,7 @@ pub async fn run_sync(
                     current: None,
                     total: None,
                 });
-                run_full_sync(&textures_dir, &github_token, &window).await?
+                run_full_sync(&textures_dir, last_sync_commit.as_deref(), &github_token, &window).await?
             }
             Err(e) if e.contains("TRUNCATED") => {
                 let _ = window.emit("sync-progress", SyncProgressPayload {
@@ -1369,30 +1417,11 @@ pub async fn run_sync(
                     current: None,
                     total: None,
                 });
-                run_full_sync(&textures_dir, &github_token, &window).await?
+                run_full_sync(&textures_dir, last_sync_commit.as_deref(), &github_token, &window).await?
             }
             Err(e) => return Err(e),
         }
     };
-
-    // Clean up empty directories
-    let textures_path = PathBuf::from(&textures_dir);
-    let slus_path = textures_path.join(SLUS_FOLDER);
-
-    let _ = window.emit("sync-progress", SyncProgressPayload {
-        stage: "sync_complete".to_string(),
-        message: "Cleaning up empty directories...".to_string(),
-        current: None,
-        total: None,
-    });
-
-    let dirs_removed = cleanup_empty_directories(&slus_path, &window);
-    let _ = window.emit("sync-progress", SyncProgressPayload {
-        stage: "sync_complete".to_string(),
-        message: format!("Removed {} empty directories", dirs_removed),
-        current: None,
-        total: None,
-    });
 
     // Sync portion complete - verification will be triggered separately by frontend
     let _ = window.emit("sync-progress", SyncProgressPayload {
@@ -1450,17 +1479,7 @@ pub async fn run_quick_count_check(
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
         stage: "counting".to_string(),
-        message: "Counting local files...".to_string(),
-        current: None,
-        total: None,
-    });
-
-    // Count local files (fast, no SHA)
-    let local_count = count_local_files(&textures_path)?;
-
-    let _ = window.emit("sync-progress", SyncProgressPayload {
-        stage: "counting".to_string(),
-        message: format!("Local: {} files. Fetching remote count...", local_count),
+        message: "Fetching remote count...".to_string(),
         current: None,
         total: None,
     });
@@ -1468,6 +1487,16 @@ pub async fn run_quick_count_check(
     // Fetch remote tree and count (excluding user-customs)
     let (remote_files, _) = fetch_github_tree(&github_token).await?;
     let remote_count = remote_files.keys().filter(|p| !should_skip_path(p)).count();
+
+    let _ = window.emit("sync-progress", SyncProgressPayload {
+        stage: "counting".to_string(),
+        message: format!("Remote: {} files. Counting local files...", remote_count),
+        current: None,
+        total: None,
+    });
+
+    // Count local files in the pack's folders (fast, no SHA)
+    let local_count = count_local_files(&textures_path, &PackOwnership::new(&remote_files, None))?;
 
     let counts_match = local_count == remote_count;
 
@@ -1490,6 +1519,7 @@ pub async fn run_quick_count_check(
 pub async fn analyze_full_sync(
     textures_dir: String,
     github_token: Option<String>,
+    last_sync_commit: Option<String>,
     window: Window,
 ) -> Result<SyncAnalysis, String> {
     let textures_path = PathBuf::from(&textures_dir);
@@ -1590,35 +1620,9 @@ pub async fn analyze_full_sync(
         files_to_add.push(SyncFile { path: path.clone(), to_disabled: false });
     }
 
-    // Determine files to delete
-    let mut files_to_delete: Vec<String> = Vec::new();
-
-    for local_path in local_files.keys() {
-        if should_skip_path(local_path) {
-            continue;
-        }
-
-        if remote_files.contains_key(local_path) {
-            continue;
-        }
-
-        if is_disabled_filename(get_filename(local_path)) {
-            if let Some(enabled_path) = get_enabled_path(local_path) {
-                // If enabled version exists LOCALLY, delete the disabled version
-                // (having both doesn't make sense - enabled takes precedence)
-                if local_files.contains_key(&enabled_path) {
-                    files_to_delete.push(local_path.clone());
-                    continue;
-                }
-                // If enabled version exists in remote (but not locally), keep disabled version
-                if remote_files.contains_key(&enabled_path) {
-                    continue;
-                }
-            }
-        }
-
-        files_to_delete.push(local_path.clone());
-    }
+    // Determine files to delete (files the pack put there that it no longer has)
+    let ownership = pack_ownership(&remote_files, &commit_sha, last_sync_commit.as_deref(), &github_token, &window).await;
+    let files_to_delete = select_files_to_delete(&local_files, &remote_files, &ownership, true);
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
         stage: "analysis_complete".to_string(),
@@ -1705,11 +1709,10 @@ pub async fn execute_analyzed_sync(
             fs::remove_file(&file_path)
                 .map_err(|e| format!("Failed to delete {}: {}", path, e))?;
             deleted += 1;
+
+            remove_emptied_folders(&slus_path, &file_path);
         }
     }
-
-    // Cleanup empty directories
-    cleanup_empty_directories(&slus_path, &window);
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
         stage: "complete".to_string(),
@@ -1728,4 +1731,203 @@ pub async fn execute_analyzed_sync(
         files_skipped: 0,
         new_commit_sha: commit_sha,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    // The pack as the repository ships it now, and the extra files it shipped at
+    // the version the player last synced to.
+    const PACK_NOW: &[&str] = &[
+        "JSGME README.txt",
+        "replacements/teams/a.png",
+        "replacements/teams/b.png",
+        "alternates/c.png",
+    ];
+    const PACK_BEFORE_ONLY: &[&str] = &[
+        "replacements/teams/stale.png",
+        "replacements/old-folder/z.png",
+    ];
+
+    // Files in the game's texture folder that the pack never put there.
+    const NOT_THE_PACKS: &[&str] = &[
+        "dumps/x.png",
+        "dumps/sub/x2.png",
+        "replacements/user-customs/u.png",
+        "replacements/user-customs/.notes",
+        "replacements/my-pack--v1/y.png",
+    ];
+    const EMPTY_PLAYER_FOLDER: &str = "replacements/my-empty-pack--v2";
+
+    fn tree(paths: &[&str]) -> HashMap<String, String> {
+        paths.iter().map(|p| (p.to_string(), compute_sha_for_content(p.as_bytes()))).collect()
+    }
+
+    /// A texture folder after a sync to the previous pack version, plus the
+    /// emulator's dumps and the player's own folders. b.png is disabled by the player.
+    fn fixture(name: &str) -> (PathBuf, PathBuf) {
+        let textures = std::env::temp_dir().join(format!("sync-test-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&textures);
+        let slus = textures.join(SLUS_FOLDER);
+        let mut files: Vec<String> = PACK_NOW.iter().chain(PACK_BEFORE_ONLY).chain(NOT_THE_PACKS).map(|p| p.to_string()).collect();
+        files.retain(|p| p != "replacements/teams/b.png");
+        files.push("replacements/teams/-b.png".to_string());
+        for rel in &files {
+            let path = slus.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let content = if rel.ends_with("-b.png") { "replacements/teams/b.png" } else { rel.as_str() };
+            fs::write(&path, content).unwrap();
+        }
+        fs::create_dir_all(slus.join(EMPTY_PLAYER_FOLDER)).unwrap();
+        (textures, slus)
+    }
+
+    fn sorted(v: Vec<String>) -> Vec<String> {
+        v.into_iter().collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    fn expected_deletions() -> Vec<String> {
+        sorted(PACK_BEFORE_ONLY.iter().map(|p| p.to_string()).collect())
+    }
+
+    fn assert_player_files_kept(slus: &Path) {
+        for rel in NOT_THE_PACKS {
+            assert!(slus.join(rel).is_file(), "sync removed {}, which the pack never put there", rel);
+        }
+        assert!(slus.join(EMPTY_PLAYER_FOLDER).is_dir(), "sync removed the player's empty folder {}", EMPTY_PLAYER_FOLDER);
+        assert!(slus.join("replacements/teams/-b.png").is_file(), "sync removed the player's disabled pack file");
+    }
+
+    // --- the seam: how each test reaches the sync code -------------------------
+
+    fn full_sync_deletions(local: &HashMap<String, String>, now: &HashMap<String, String>, before: &HashMap<String, String>, drop_disabled: bool) -> Vec<String> {
+        let ownership = PackOwnership::new(now, Some(before.keys().cloned().collect()));
+        select_files_to_delete(local, now, &ownership, drop_disabled)
+    }
+
+    fn cleanup_after_sync(slus: &Path, deleted: &[String]) {
+        for rel in deleted {
+            remove_emptied_folders(slus, &slus.join(rel));
+        }
+    }
+
+    fn count_for_quick_check(textures: &Path, now: &HashMap<String, String>) -> usize {
+        count_local_files(textures, &PackOwnership::new(now, None)).unwrap()
+    }
+
+    // --- the tests ---------------------------------------------------------------
+
+    fn run_full_sync_on_disk(name: &str, drop_disabled: bool) {
+        let (textures, slus) = fixture(name);
+        let local = build_local_file_map(&textures).unwrap();
+        let mut before = tree(PACK_NOW);
+        before.extend(tree(PACK_BEFORE_ONLY));
+        let deletions = sorted(full_sync_deletions(&local, &tree(PACK_NOW), &before, drop_disabled));
+        println!("{}: full sync would delete {:?}", name, deletions);
+        for rel in &deletions {
+            fs::remove_file(slus.join(rel)).unwrap();
+        }
+        cleanup_after_sync(&slus, &deletions);
+        assert_eq!(deletions, expected_deletions(), "a full sync must delete exactly the files the pack stopped shipping");
+        assert_player_files_kept(&slus);
+        assert!(!slus.join("replacements/old-folder").exists(), "the folder the pack dropped is left behind");
+        assert!(slus.join("replacements/teams/a.png").is_file());
+        let _ = fs::remove_dir_all(&textures);
+    }
+
+    #[test]
+    fn full_sync_removes_only_files_the_pack_put_there() {
+        run_full_sync_on_disk("full", true);
+    }
+
+    #[test]
+    fn verification_removes_only_files_the_pack_put_there() {
+        run_full_sync_on_disk("verify", false);
+    }
+
+    #[test]
+    fn incremental_sync_cleanup_leaves_player_folders_alone() {
+        // The compare API reports the pack's removed files; the incremental sync
+        // deletes those, then the after-sync cleanup runs.
+        let (textures, slus) = fixture("incremental");
+        let removed: Vec<String> = PACK_BEFORE_ONLY.iter().map(|p| p.to_string()).collect();
+        for rel in &removed {
+            fs::remove_file(slus.join(rel)).unwrap();
+        }
+        cleanup_after_sync(&slus, &removed);
+        assert_player_files_kept(&slus);
+        assert!(!slus.join("replacements/old-folder").exists(), "the folder the pack dropped is left behind");
+        let _ = fs::remove_dir_all(&textures);
+    }
+
+    #[test]
+    fn quick_count_ignores_files_outside_the_pack() {
+        // A texture folder fully synced to the pack as it is now, with the
+        // emulator's dumps and the player's folders beside it.
+        let (textures, slus) = fixture("count");
+        for rel in PACK_BEFORE_ONLY {
+            fs::remove_file(slus.join(rel)).unwrap();
+        }
+        let now = tree(PACK_NOW);
+        let remote_count = now.keys().filter(|p| !should_skip_path(p)).count();
+        let local_count = count_for_quick_check(&textures, &now);
+        println!("count: local {} remote {}", local_count, remote_count);
+        assert_eq!(local_count, remote_count, "files the pack never owned make the count disagree and prompt a full sync");
+        let _ = fs::remove_dir_all(&textures);
+    }
+
+    #[test]
+    fn fixture_positive_control() {
+        // The scan sees the files the tests protect, so a pass is not a blind spot.
+        let (textures, _slus) = fixture("control");
+        let local = build_local_file_map(&textures).unwrap();
+        let seen: HashSet<&str> = local.keys().map(|k| k.as_str()).collect();
+        for rel in ["dumps/x.png", "dumps/sub/x2.png", "replacements/my-pack--v1/y.png", "replacements/teams/stale.png", "replacements/old-folder/z.png"] {
+            assert!(seen.contains(rel), "the local scan does not see {}", rel);
+        }
+        let _ = fs::remove_dir_all(&textures);
+    }
+
+    #[test]
+    fn full_sync_without_the_last_synced_version_keeps_unknown_folders() {
+        // When the last synced version cannot be read, only folders the pack has
+        // now are cleaned: a folder it dropped is indistinguishable from a player's.
+        let (textures, _slus) = fixture("no-previous");
+        let local = build_local_file_map(&textures).unwrap();
+        let now = tree(PACK_NOW);
+        let ownership = PackOwnership::new(&now, None);
+        let deletions = sorted(select_files_to_delete(&local, &now, &ownership, true));
+        assert_eq!(deletions, vec!["replacements/teams/stale.png".to_string()]);
+        let _ = fs::remove_dir_all(&textures);
+    }
+
+    #[test]
+    fn disabled_copy_of_a_dropped_pack_file_is_deleted() {
+        let mut local = tree(PACK_NOW);
+        local.insert("replacements/old-folder/-z.png".to_string(), String::new());
+        local.insert("dumps/-x.png".to_string(), String::new());
+        let now = tree(PACK_NOW);
+        let mut before = tree(PACK_NOW);
+        before.extend(tree(PACK_BEFORE_ONLY));
+        let deletions = full_sync_deletions(&local, &now, &before, true);
+        assert_eq!(deletions, vec!["replacements/old-folder/-z.png".to_string()]);
+    }
+
+    #[test]
+    fn emptied_folder_removal_stops_at_a_folder_with_content() {
+        let (textures, slus) = fixture("walk-up");
+        fs::write(slus.join("replacements/old-folder/Thumbs.db"), "junk").unwrap();
+        fs::remove_file(slus.join("replacements/old-folder/z.png")).unwrap();
+        let removed = remove_emptied_folders(&slus, &slus.join("replacements/old-folder/z.png"));
+        assert_eq!(removed, 1, "only the emptied folder goes; replacements/ still has content");
+        assert!(!slus.join("replacements/old-folder").exists());
+        assert!(slus.join("replacements").is_dir());
+        // A folder with a file the sync did not remove stays.
+        fs::remove_file(slus.join("replacements/teams/a.png")).unwrap();
+        assert_eq!(remove_emptied_folders(&slus, &slus.join("replacements/teams/a.png")), 0);
+        assert!(slus.join("replacements/teams/-b.png").is_file());
+        let _ = fs::remove_dir_all(&textures);
+    }
 }
