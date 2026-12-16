@@ -94,6 +94,11 @@ process() {
         rm -rf "$work"
         return 0
     fi
+    # The extracted AppDir carries Tauri's modes: AppRun.wrapped is 0770 (no o+rx), and current
+    # appimagetool refuses to pack an AppDir with a file others cannot read or execute ("Fix:
+    # chmod a+r,a+x .../AppRun.wrapped", rc 123). Make the tree world-readable and executables
+    # world-executable right before the repack, so the AppImage runs for any user.
+    chmod -R a+rX "$work/squashfs-root"
     if ! appimagetool --no-appstream "$work/squashfs-root" "$work/out.AppImage" >"$work/tool.log" 2>&1; then
         echo "FAIL appimagetool could not repack $img" >&2
         tail -5 "$work/tool.log" >&2

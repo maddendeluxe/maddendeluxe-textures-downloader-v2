@@ -1,3 +1,4 @@
+use super::pack_target::PackTarget;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -20,6 +21,9 @@ pub struct AppState {
     /// Whether the user has acknowledged the sync disclaimer
     #[serde(default)]
     pub sync_disclaimer_acknowledged: bool,
+    /// PenguinScreen2 target: the pack installed and synced (None: the PCSX2 target)
+    #[serde(default)]
+    pub pack_target: Option<PackTarget>,
 }
 
 /// Get the path to the state file
@@ -114,5 +118,13 @@ pub fn set_github_token(app: AppHandle, token: String) -> Result<(), String> {
 pub fn set_sync_disclaimer_acknowledged(app: AppHandle, acknowledged: bool) -> Result<(), String> {
     let mut state = load_state(app.clone())?;
     state.sync_disclaimer_acknowledged = acknowledged;
+    save_state(app, state)
+}
+
+/// Choose the install target: a pack for PenguinScreen2, or None for the PCSX2 target
+#[tauri::command]
+pub fn set_pack_target(app: AppHandle, pack: Option<PackTarget>) -> Result<(), String> {
+    let mut state = load_state(app.clone())?;
+    state.pack_target = pack;
     save_state(app, state)
 }
