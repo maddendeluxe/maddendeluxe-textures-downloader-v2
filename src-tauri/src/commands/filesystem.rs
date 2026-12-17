@@ -69,3 +69,21 @@ pub fn validate_directory(path: String) -> Result<bool, String> {
         Err(e) => Err(format!("Cannot access directory: {}", e)),
     }
 }
+
+/// PenguinScreen2 target: whether this base's pack (its folder or its other files) is installed
+#[tauri::command]
+pub fn check_existing_pack(textures_dir: String, base: String) -> Result<bool, String> {
+    Ok(super::pack_target::pack_exists(&PathBuf::from(&textures_dir), &base))
+}
+
+/// PenguinScreen2 target: move this base's pack out of the emulator's way, to `<SLUS>/<base>_backup_<time>/`
+#[tauri::command]
+pub fn backup_existing_pack(textures_dir: String, base: String) -> Result<String, String> {
+    super::pack_target::backup_pack(&PathBuf::from(&textures_dir), &base)
+}
+
+/// PenguinScreen2 target: delete this base's pack folder and its other files
+#[tauri::command]
+pub fn delete_existing_pack(textures_dir: String, base: String) -> Result<(), String> {
+    super::pack_target::delete_pack(&PathBuf::from(&textures_dir), &base)
+}

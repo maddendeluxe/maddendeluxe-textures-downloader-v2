@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import type { PackTarget } from "../packTarget";
 import { listen } from "@tauri-apps/api/event";
 import { openExternal } from "../openExternal";
 import SyncProgress from "./SyncProgress";
@@ -18,6 +19,7 @@ interface SyncResult {
   files_renamed: number;
   files_skipped: number;
   new_commit_sha: string;
+  pack_folder?: string;
 }
 
 interface SyncProgressPayload {
@@ -53,6 +55,8 @@ interface SyncTabProps {
   lastSyncCommit: string | null;
   lastSyncTimestamp: string | null;
   githubToken: string | null;
+  /** PenguinScreen2 target; null for the PCSX2 target */
+  packTarget: PackTarget | null;
   onSyncComplete: (commitSha: string) => void;
   onTokenChange: (token: string) => void;
 }
@@ -90,6 +94,7 @@ function SyncTab({
   lastSyncCommit,
   lastSyncTimestamp,
   githubToken,
+  packTarget,
   onSyncComplete,
   onTokenChange,
 }: SyncTabProps) {
@@ -128,7 +133,7 @@ function SyncTab({
     if (texturesDir) {
       checkSyncStatus();
     }
-  }, [texturesDir, githubToken]);
+  }, [texturesDir, githubToken, packTarget]);
 
   // Update token input when prop changes
   useEffect(() => {
@@ -148,6 +153,7 @@ function SyncTab({
         texturesDir: texturesDir || "",
         lastSyncCommit: overrideCommit || lastSyncCommit || null,
         githubToken: githubToken || null,
+        pack: packTarget,
       };
 
       const result = await invoke<SyncStatusResult>("check_sync_status", params);
@@ -183,6 +189,7 @@ function SyncTab({
           texturesDir,
           githubToken,
           lastSyncCommit,
+          pack: packTarget,
         });
 
         // Check if there are files that will be replaced or deleted
@@ -203,6 +210,7 @@ function SyncTab({
           lastSyncCommit,
           githubToken,
           fullSync: false,
+          pack: packTarget,
         });
 
         await finishSync(result);
@@ -225,6 +233,7 @@ function SyncTab({
         filesToDelete: analysis.files_to_delete,
         commitSha: analysis.commit_sha,
         githubToken,
+        pack: packTarget,
       });
 
       await finishSync(result);
@@ -240,6 +249,7 @@ function SyncTab({
       const quickCheck = await invoke<QuickCheckResult>("run_quick_count_check", {
         texturesDir,
         githubToken,
+        pack: packTarget,
       });
       setQuickCheckResult(quickCheck);
     } catch (countError) {

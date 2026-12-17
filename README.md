@@ -192,6 +192,41 @@ xcode-select --install
 
 <img src="assets/screenshot-installdone.png" alt="Screenshot of installation complete screen." width="400">
 
+#### Installing for PenguinScreen2 <a name="usage--penguinscreen2">
+
+Choose **PenguinScreen2** under **Emulator** and pick a **Texture pack release**: a release tag of the
+texture pack (for example `v0.6.1-beta`) or `main`. Browse to PenguinScreen2's textures folder. The
+pack then goes in as one named folder that PenguinScreen2 can pick by name:
+
+```
+<textures>/<SLUS>/replacements/<base>--v<version>/   the pack's replacements (the textures)
+<textures>/<SLUS>/<base>/                            MODS, alternates, the JSGME files and the rest
+```
+
+`<base>` is the pack's name, the one the game's PenguinScreen2 profile asks for: the texture repository's
+name and the release's version number (`v0.6.1-beta` gives `madden09deluxe-0-6-1`; for `main`, the newest
+release's), unless a launcher names another. `<version>` is the release itself, and
+comes from the release tag (`v0.6.1-beta` gives `0.6.1-beta`); for `main`, or a tag that is
+not a version number, it is the commit's date and short id (`20261002-5cbfe8f-main`). A sync updates the
+files of that release and, when the version changes, renames the folder in one step, so there is only
+ever one folder per pack. Other packs in `replacements/` and the emulator's `dumps/` are never touched.
+While an install or a sync runs, the app holds `<textures>/<SLUS>/replacements/.<base>.lock`.
+
+A launcher can open the app already pointed at the folder and release, so the player is not asked:
+
+```
+<app> --target penguinscreen2 --textures-dir <PenguinScreen2 textures folder> --ref <tag or main> [--pack-base <base>]
+```
+
+Without `--pack-base` the base is read from `--ref`; `--ref main` (or a tag that is not a version number)
+then needs `--pack-base`, since which game version the pack is for is not in its name.
+
+The lock file is shared: a program that changes the pack folder creates it first (create-new, so only one
+program can hold it), writes `{"holder": "<its name>", "pid": <its process id>}` into it, and deletes it
+when done. The app will not start an install or a sync while someone else holds it; a lock whose process
+is gone is taken over. `<textures>/<SLUS>/<base>/.pack-install.json` records the installed release, its
+commit, version and folder.
+
 ### Updating and Syncing <a name="usage--sync">
 
 1. Select the **Sync** tab

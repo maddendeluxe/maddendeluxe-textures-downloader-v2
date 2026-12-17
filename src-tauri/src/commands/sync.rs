@@ -1,3 +1,4 @@
+use super::pack_target::{acquire_lock, finish_sync, pack_folder_name, pack_version, read_marker, Layout, PackLock, PackMarker, PackTarget};
 use crate::config::{REPO_NAME, REPO_OWNER, SLUS_FOLDER, SPARSE_PATH};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,9 @@ pub struct SyncResult {
     pub files_renamed: u32,
     pub files_skipped: u32,
     pub new_commit_sha: String,
+    /// PenguinScreen2 target: the pack folder's name after the sync
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pack_folder: Option<String>,
 }
 
 /// Verification scan result (discrepancies found)
@@ -434,8 +438,33 @@ pub async fn get_latest_commit() -> Result<String, String> {
 }
 
 async fn get_latest_commit_with_token(token: &Option<String>) -> Result<String, String> {
-    let (sha, _) = get_commit_details_with_token("main", token).await?;
+    get_ref_commit_with_token("main", token).await
+}
+
+/// The commit a ref (a branch or a release tag) points at
+async fn get_ref_commit_with_token(git_ref: &str, token: &Option<String>) -> Result<String, String> {
+    let (sha, _) = get_commit_details_with_token(git_ref, token).await?;
     Ok(sha)
+}
+
+/// The pack's release tags, newest first as GitHub lists them
+#[tauri::command]
+pub async fn list_pack_tags(github_token: Option<String>) -> Result<Vec<String>, String> {
+    #[derive(Deserialize)]
+    struct Tag {
+        name: String,
+    }
+    let client = Client::new();
+    let url = format!("https://api.github.com/repos/{}/{}/tags?per_page=100", REPO_OWNER, REPO_NAME);
+    let response = build_request(&client, &url, &github_token)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch the pack's releases: {}", e))?;
+    if !response.status().is_success() {
+        return Err(format!("GitHub API error: {}", response.status()));
+    }
+    let tags: Vec<Tag> = response.json().await.map_err(|e| format!("Failed to parse the release list: {}", e))?;
+    Ok(tags.into_iter().map(|t| t.name).collect())
 }
 
 /// Fetch commit details (sha and date) for a given commit reference
@@ -564,11 +593,11 @@ async fn fetch_tree_files_recursive(
 }
 
 /// Fetch the GitHub tree for the sparse path (used for full sync)
-async fn fetch_github_tree(token: &Option<String>) -> Result<(HashMap<String, String>, String), String> {
+async fn fetch_github_tree(git_ref: &str, token: &Option<String>) -> Result<(HashMap<String, String>, String), String> {
     let client = Client::new();
 
-    // First get the latest commit SHA
-    let commit_sha = get_latest_commit_with_token(token).await?;
+    // First get the commit the ref points at
+    let commit_sha = get_ref_commit_with_token(git_ref, token).await?;
     let file_map = fetch_github_tree_at(&client, &commit_sha, token).await?;
 
     Ok((file_map, commit_sha))
@@ -667,34 +696,61 @@ async fn fetch_changed_files(
 }
 
 /// Build a map of local files (relative_path -> sha)
+#[cfg(test)]
 fn build_local_file_map(textures_dir: &Path) -> Result<HashMap<String, String>, String> {
-    let slus_path = textures_dir.join(SLUS_FOLDER);
-    if !slus_path.exists() {
+    build_local_file_map_in(&Layout::Slus { slus: textures_dir.join(SLUS_FOLDER) })
+}
+
+/// Build the map of local files, keyed by their path in the repository's game folder
+fn build_local_file_map_in(layout: &Layout) -> Result<HashMap<String, String>, String> {
+    if !layout.slus().exists() {
         return Err(format!("{} folder not found", SLUS_FOLDER));
     }
 
     let mut file_map: HashMap<String, String> = HashMap::new();
-    build_local_file_map_recursive(&slus_path, &slus_path, &mut file_map)?;
+    for (root, prefix, exclude) in layout.scan_roots() {
+        if !root.exists() {
+            continue;
+        }
+        let mut found: HashMap<String, String> = HashMap::new();
+        build_local_file_map_recursive(&root, &root, &mut found)?;
+        for (rel, sha) in found {
+            if exclude.map_or(false, |ex| rel == ex || rel.starts_with(&format!("{}/", ex))) {
+                continue;
+            }
+            file_map.insert(format!("{}{}", prefix, rel), sha);
+        }
+    }
     Ok(file_map)
 }
 
 /// Count local files quickly (no SHA computation). Only files in folders the pack
 /// has are counted, so the emulator's dumps and the player's own folders do not
 /// make the count disagree with the repository. OS junk files are not counted.
+#[cfg(test)]
 fn count_local_files(textures_dir: &Path, ownership: &PackOwnership) -> Result<usize, String> {
-    let slus_path = textures_dir.join(SLUS_FOLDER);
-    if !slus_path.exists() {
+    count_local_files_in(&Layout::Slus { slus: textures_dir.join(SLUS_FOLDER) }, ownership)
+}
+
+fn count_local_files_in(layout: &Layout, ownership: &PackOwnership) -> Result<usize, String> {
+    if !layout.slus().exists() {
         return Err(format!("{} folder not found", SLUS_FOLDER));
     }
 
     let mut count = 0;
-    count_local_files_recursive(&slus_path, &slus_path, ownership, &mut count)?;
+    for (root, prefix, exclude) in layout.scan_roots() {
+        if root.exists() {
+            count_local_files_recursive(&root, &root, prefix, exclude, ownership, &mut count)?;
+        }
+    }
     Ok(count)
 }
 
 fn count_local_files_recursive(
     base_path: &Path,
     current_path: &Path,
+    prefix: &str,
+    exclude: Option<&str>,
     ownership: &PackOwnership,
     count: &mut usize,
 ) -> Result<(), String> {
@@ -713,7 +769,7 @@ fn count_local_files_recursive(
         }
 
         if path.is_dir() {
-            count_local_files_recursive(base_path, &path, ownership, count)?;
+            count_local_files_recursive(base_path, &path, prefix, exclude, ownership, count)?;
         } else if path.is_file() {
             let relative_path = path
                 .strip_prefix(base_path)
@@ -722,6 +778,10 @@ fn count_local_files_recursive(
                 .to_string();
 
             let relative_path = relative_path.replace('\\', "/");
+            if exclude.map_or(false, |ex| relative_path.starts_with(&format!("{}/", ex))) {
+                continue;
+            }
+            let relative_path = format!("{}{}", prefix, relative_path);
 
             // Skip user-customs, and anything the pack did not put there
             if should_skip_path(&relative_path) || !ownership.put_there(&relative_path) {
@@ -782,13 +842,14 @@ fn build_local_file_map_recursive(
 /// Download a file from GitHub raw content
 async fn download_file(
     client: &Client,
+    git_ref: &str,
     relative_path: &str,
     dest_path: &Path,
     token: &Option<String>,
 ) -> Result<(), String> {
     let url = format!(
-        "https://raw.githubusercontent.com/{}/{}/main/{}/{}",
-        REPO_OWNER, REPO_NAME, SPARSE_PATH, relative_path
+        "https://raw.githubusercontent.com/{}/{}/{}/{}/{}",
+        REPO_OWNER, REPO_NAME, git_ref, SPARSE_PATH, relative_path
     );
 
     let mut req = client
@@ -830,13 +891,13 @@ async fn download_file(
 
 /// Check if a local file exists (either normal or disabled version)
 /// Returns (exists, is_disabled, actual_path)
-fn find_local_file(slus_path: &Path, relative_path: &str) -> (bool, bool, PathBuf) {
-    let normal_path = slus_path.join(relative_path);
+fn find_local_file(layout: &Layout, relative_path: &str) -> (bool, bool, PathBuf) {
+    let normal_path = layout.local_path(relative_path);
     if normal_path.exists() {
         return (true, false, normal_path);
     }
 
-    let disabled_path = slus_path.join(get_disabled_path(relative_path));
+    let disabled_path = layout.local_path(&get_disabled_path(relative_path));
     if disabled_path.exists() {
         return (true, true, disabled_path);
     }
@@ -846,13 +907,12 @@ fn find_local_file(slus_path: &Path, relative_path: &str) -> (bool, bool, PathBu
 
 /// Run incremental sync (only changes since last sync)
 async fn run_incremental_sync(
-    textures_dir: &str,
+    layout: &Layout,
+    git_ref: &str,
     last_commit: &str,
     token: &Option<String>,
     window: &Window,
 ) -> Result<SyncResult, String> {
-    let textures_path = PathBuf::from(textures_dir);
-    let slus_path = textures_path.join(SLUS_FOLDER);
     let client = Client::new();
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
@@ -862,8 +922,8 @@ async fn run_incremental_sync(
         total: None,
     });
 
-    // Get latest commit
-    let latest_sha = get_latest_commit_with_token(token).await?;
+    // Get the commit the ref points at now
+    let latest_sha = get_ref_commit_with_token(git_ref, token).await?;
 
     if latest_sha == last_commit {
         let _ = window.emit("sync-progress", SyncProgressPayload {
@@ -878,6 +938,7 @@ async fn run_incremental_sync(
             files_renamed: 0,
             files_skipped: 0,
             new_commit_sha: latest_sha,
+            pack_folder: None,
         });
     }
 
@@ -922,43 +983,43 @@ async fn run_incremental_sync(
         match file.status.as_str() {
             "added" | "modified" => {
                 // Check if we have a disabled version locally
-                let (exists, is_disabled, local_path) = find_local_file(&slus_path, &relative_path);
+                let (exists, is_disabled, local_path) = find_local_file(layout, &relative_path);
 
                 if exists && is_disabled {
                     // Download to the disabled path (preserve disabled state)
                     let disabled_rel_path = get_disabled_path(&relative_path);
-                    let dest = slus_path.join(&disabled_rel_path);
-                    download_file(&client, &relative_path, &dest, token).await?;
+                    let dest = layout.local_path(&disabled_rel_path);
+                    download_file(&client, git_ref, &relative_path, &dest, token).await?;
                 } else {
                     // Download to normal path
-                    download_file(&client, &relative_path, &local_path, token).await?;
+                    download_file(&client, git_ref, &relative_path, &local_path, token).await?;
                 }
                 downloaded += 1;
             }
             "removed" => {
                 // Delete the file (check both normal and disabled versions)
-                let (exists, _, local_path) = find_local_file(&slus_path, &relative_path);
+                let (exists, _, local_path) = find_local_file(layout, &relative_path);
                 if exists {
                     fs::remove_file(&local_path)
                         .map_err(|e| format!("Failed to delete {}: {}", relative_path, e))?;
                     deleted += 1;
 
                     // Remove the folders this left empty
-                    remove_emptied_folders(&slus_path, &local_path);
+                    remove_emptied_folders(&layout.root_for(&relative_path), &local_path);
                 }
             }
             "renamed" => {
                 if let Some(old_filename) = &file.previous_filename {
                     if old_filename.starts_with(&prefix) {
                         let old_rel_path = old_filename.strip_prefix(&prefix).unwrap();
-                        let (exists, is_disabled, old_local_path) = find_local_file(&slus_path, old_rel_path);
+                        let (exists, is_disabled, old_local_path) = find_local_file(layout, old_rel_path);
 
                         if exists {
                             // Determine new path (preserve disabled state)
                             let new_local_path = if is_disabled {
-                                slus_path.join(get_disabled_path(&relative_path))
+                                layout.local_path(&get_disabled_path(&relative_path))
                             } else {
-                                slus_path.join(&relative_path)
+                                layout.local_path(&relative_path)
                             };
 
                             // Ensure parent directory exists
@@ -973,11 +1034,11 @@ async fn run_incremental_sync(
                             renamed += 1;
 
                             // Remove the old folders this left empty
-                            remove_emptied_folders(&slus_path, &old_local_path);
+                            remove_emptied_folders(&layout.root_for(old_rel_path), &old_local_path);
                         } else {
                             // Old file doesn't exist locally, download the new one
-                            let dest = slus_path.join(&relative_path);
-                            download_file(&client, &relative_path, &dest, token).await?;
+                            let dest = layout.local_path(&relative_path);
+                            download_file(&client, git_ref, &relative_path, &dest, token).await?;
                             downloaded += 1;
                         }
                     }
@@ -1005,18 +1066,18 @@ async fn run_incremental_sync(
         files_renamed: renamed,
         files_skipped: skipped,
         new_commit_sha: latest_sha,
+        pack_folder: None,
     })
 }
 
 /// Run full sync (compare all files)
 async fn run_full_sync(
-    textures_dir: &str,
+    layout: &Layout,
+    git_ref: &str,
     last_sync_commit: Option<&str>,
     token: &Option<String>,
     window: &Window,
 ) -> Result<SyncResult, String> {
-    let textures_path = PathBuf::from(textures_dir);
-    let slus_path = textures_path.join(SLUS_FOLDER);
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
         stage: "fetching".to_string(),
@@ -1026,7 +1087,7 @@ async fn run_full_sync(
     });
 
     // Fetch GitHub tree
-    let (remote_files, commit_sha) = fetch_github_tree(token).await?;
+    let (remote_files, commit_sha) = fetch_github_tree(git_ref, token).await?;
     // Count excluding user-customs and hidden files for accurate comparison
     let remote_count = remote_files.keys().filter(|p| !should_skip_path(p)).count();
 
@@ -1045,7 +1106,7 @@ async fn run_full_sync(
         total: None,
     });
 
-    let local_files = build_local_file_map(&textures_path)?;
+    let local_files = build_local_file_map_in(&layout)?;
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
         stage: "scanning".to_string(),
@@ -1085,7 +1146,7 @@ async fn run_full_sync(
         // Check normal path
         if local_files.contains_key(path) {
             // File exists - check SHA with normalization support
-            let local_path = slus_path.join(path);
+            let local_path = layout.local_path(path);
             if let Ok(local_sha) = compute_git_blob_sha_with_normalization(&local_path, Some(remote_sha)) {
                 if &local_sha == remote_sha {
                     continue; // Up to date (raw or normalized match)
@@ -1099,7 +1160,7 @@ async fn run_full_sync(
         let disabled_path = get_disabled_path(path);
         if local_files.contains_key(&disabled_path) {
             // Disabled file exists - check SHA with normalization support
-            let local_path = slus_path.join(&disabled_path);
+            let local_path = layout.local_path(&disabled_path);
             if let Ok(local_sha) = compute_git_blob_sha_with_normalization(&local_path, Some(remote_sha)) {
                 if &local_sha == remote_sha {
                     continue; // Up to date (disabled, raw or normalized match)
@@ -1140,12 +1201,12 @@ async fn run_full_sync(
         });
 
         let dest_path = if *is_disabled {
-            slus_path.join(get_disabled_path(path))
+            layout.local_path(&get_disabled_path(path))
         } else {
-            slus_path.join(path)
+            layout.local_path(path)
         };
 
-        download_file(&client, path, &dest_path, token).await?;
+        download_file(&client, git_ref, path, &dest_path, token).await?;
         downloaded += 1;
     }
 
@@ -1160,13 +1221,13 @@ async fn run_full_sync(
             total: Some(delete_count),
         });
 
-        let file_path = slus_path.join(path);
+        let file_path = layout.local_path(path);
         if file_path.exists() {
             fs::remove_file(&file_path)
                 .map_err(|e| format!("Failed to delete {}: {}", path, e))?;
             deleted += 1;
 
-            remove_emptied_folders(&slus_path, &file_path);
+            remove_emptied_folders(&layout.root_for(path), &file_path);
         }
     }
 
@@ -1183,6 +1244,7 @@ async fn run_full_sync(
         files_renamed: 0,
         files_skipped: 0,
         new_commit_sha: commit_sha,
+        pack_folder: None,
     })
 }
 
@@ -1192,9 +1254,11 @@ pub async fn run_verification_scan(
     textures_dir: String,
     github_token: Option<String>,
     last_sync_commit: Option<String>,
+    pack: Option<PackTarget>,
     window: Window,
 ) -> Result<VerificationResult, String> {
-    let textures_path = PathBuf::from(&textures_dir);
+    let (layout, git_ref, last_sync_commit) = resolve_target(&textures_dir, pack.as_ref(), last_sync_commit)?;
+    let git_ref = git_ref.as_str();
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
         stage: "verifying".to_string(),
@@ -1204,7 +1268,7 @@ pub async fn run_verification_scan(
     });
 
     // Fetch full repo tree
-    let (remote_files, commit_sha) = fetch_github_tree(&github_token).await?;
+    let (remote_files, commit_sha) = fetch_github_tree(git_ref, &github_token).await?;
 
     // Count remote files excluding user-customs and hidden files
     let remote_file_count = remote_files.keys().filter(|p| !should_skip_path(p)).count();
@@ -1217,7 +1281,7 @@ pub async fn run_verification_scan(
     });
 
     // Build local file map (with hashes)
-    let local_files = build_local_file_map(&textures_path)?;
+    let local_files = build_local_file_map_in(&layout)?;
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
         stage: "verifying".to_string(),
@@ -1228,7 +1292,6 @@ pub async fn run_verification_scan(
 
     // Find files that need to be downloaded (missing or hash mismatch)
     let mut files_to_download: Vec<VerificationFile> = Vec::new();
-    let slus_path = textures_path.join(SLUS_FOLDER);
 
     for (repo_path, repo_sha) in &remote_files {
         if should_skip_path(repo_path) {
@@ -1238,7 +1301,7 @@ pub async fn run_verification_scan(
         // Check if normal version exists and matches
         if local_files.contains_key(repo_path) {
             // File exists - check SHA with normalization support
-            let local_path = slus_path.join(repo_path);
+            let local_path = layout.local_path(repo_path);
             if let Ok(local_sha) = compute_git_blob_sha_with_normalization(&local_path, Some(repo_sha)) {
                 if &local_sha == repo_sha {
                     continue; // File exists and matches (raw or normalized)
@@ -1256,7 +1319,7 @@ pub async fn run_verification_scan(
         let disabled_path = get_disabled_path(repo_path);
         if local_files.contains_key(&disabled_path) {
             // Disabled file exists - check SHA with normalization support
-            let local_path = slus_path.join(&disabled_path);
+            let local_path = layout.local_path(&disabled_path);
             if let Ok(local_sha) = compute_git_blob_sha_with_normalization(&local_path, Some(repo_sha)) {
                 if &local_sha == repo_sha {
                     continue; // Disabled version exists and matches (raw or normalized)
@@ -1308,10 +1371,12 @@ pub async fn apply_verification_fixes(
     files_to_download: Vec<VerificationFile>,
     files_to_delete: Vec<String>,
     github_token: Option<String>,
+    pack: Option<PackTarget>,
     window: Window,
 ) -> Result<(u32, u32), String> {
-    let textures_path = PathBuf::from(&textures_dir);
-    let slus_path = textures_path.join(SLUS_FOLDER);
+    let (layout, git_ref, _) = resolve_target(&textures_dir, pack.as_ref(), None)?;
+    let git_ref = git_ref.as_str();
+    let _lock = lock_for(&layout, "verification fixes")?;
     let client = Client::new();
 
     let mut downloaded: u32 = 0;
@@ -1337,12 +1402,12 @@ pub async fn apply_verification_fixes(
             });
 
             let dest_path = if file.to_disabled {
-                slus_path.join(get_disabled_path(&file.path))
+                layout.local_path(&get_disabled_path(&file.path))
             } else {
-                slus_path.join(&file.path)
+                layout.local_path(&file.path)
             };
 
-            download_file(&client, &file.path, &dest_path, &github_token).await?;
+            download_file(&client, git_ref, &file.path, &dest_path, &github_token).await?;
             downloaded += 1;
         }
     }
@@ -1358,13 +1423,13 @@ pub async fn apply_verification_fixes(
                 total: Some(total),
             });
 
-            let file_path = slus_path.join(path);
+            let file_path = layout.local_path(path);
             if file_path.exists() {
                 fs::remove_file(&file_path)
                     .map_err(|e| format!("Failed to delete {}: {}", path, e))?;
                 deleted += 1;
 
-                dirs_removed += remove_emptied_folders(&slus_path, &file_path);
+                dirs_removed += remove_emptied_folders(&layout.root_for(path), &file_path);
             }
         }
     }
@@ -1393,13 +1458,17 @@ pub async fn run_sync(
     last_sync_commit: Option<String>,
     github_token: Option<String>,
     full_sync: bool,
+    pack: Option<PackTarget>,
     window: Window,
 ) -> Result<SyncResult, String> {
-    let result = if full_sync || last_sync_commit.is_none() {
-        run_full_sync(&textures_dir, last_sync_commit.as_deref(), &github_token, &window).await?
+    let (layout, git_ref, last_sync_commit) = resolve_target(&textures_dir, pack.as_ref(), last_sync_commit)?;
+    let git_ref = git_ref.as_str();
+    let _lock = lock_for(&layout, "sync")?;
+    let mut result = if full_sync || last_sync_commit.is_none() {
+        run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, &window).await?
     } else {
         // Try incremental sync, fall back to full sync if it fails (e.g., commit not found or too many changes)
-        match run_incremental_sync(&textures_dir, last_sync_commit.as_ref().unwrap(), &github_token, &window).await {
+        match run_incremental_sync(&layout, git_ref, last_sync_commit.as_ref().unwrap(), &github_token, &window).await {
             Ok(r) => r,
             Err(e) if e.contains("404") || e.contains("Not Found") => {
                 let _ = window.emit("sync-progress", SyncProgressPayload {
@@ -1408,7 +1477,7 @@ pub async fn run_sync(
                     current: None,
                     total: None,
                 });
-                run_full_sync(&textures_dir, last_sync_commit.as_deref(), &github_token, &window).await?
+                run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, &window).await?
             }
             Err(e) if e.contains("TRUNCATED") => {
                 let _ = window.emit("sync-progress", SyncProgressPayload {
@@ -1417,11 +1486,12 @@ pub async fn run_sync(
                     current: None,
                     total: None,
                 });
-                run_full_sync(&textures_dir, last_sync_commit.as_deref(), &github_token, &window).await?
+                run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, &window).await?
             }
             Err(e) => return Err(e),
         }
     };
+    result.pack_folder = finish_pack_sync(&layout, git_ref, &result.new_commit_sha, &github_token).await?;
 
     // Sync portion complete - verification will be triggered separately by frontend
     let _ = window.emit("sync-progress", SyncProgressPayload {
@@ -1440,12 +1510,20 @@ pub async fn run_sync(
 /// Check sync status without making changes
 #[tauri::command]
 pub async fn check_sync_status(
-    _textures_dir: String,
+    textures_dir: String,
     last_sync_commit: Option<String>,
     github_token: Option<String>,
+    pack: Option<PackTarget>,
 ) -> Result<SyncStatusResult, String> {
-    // Get latest commit details
-    let (latest_sha, latest_date) = get_commit_details_with_token("main", &github_token).await?;
+    let (git_ref, last_sync_commit) = match &pack {
+        None => ("main".to_string(), last_sync_commit),
+        Some(p) => {
+            let (_, git_ref, last) = resolve_target(&textures_dir, Some(p), last_sync_commit)?;
+            (git_ref, last)
+        }
+    };
+    // Get the ref's commit details
+    let (latest_sha, latest_date) = get_commit_details_with_token(&git_ref, &github_token).await?;
 
     let has_changes = match &last_sync_commit {
         Some(last) if last == &latest_sha => false,
@@ -1473,9 +1551,11 @@ pub struct SyncStatusResult {
 pub async fn run_quick_count_check(
     textures_dir: String,
     github_token: Option<String>,
+    pack: Option<PackTarget>,
     window: Window,
 ) -> Result<QuickCheckResult, String> {
-    let textures_path = PathBuf::from(&textures_dir);
+    let (layout, git_ref, _) = resolve_target(&textures_dir, pack.as_ref(), None)?;
+    let git_ref = git_ref.as_str();
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
         stage: "counting".to_string(),
@@ -1485,7 +1565,7 @@ pub async fn run_quick_count_check(
     });
 
     // Fetch remote tree and count (excluding user-customs)
-    let (remote_files, _) = fetch_github_tree(&github_token).await?;
+    let (remote_files, _) = fetch_github_tree(git_ref, &github_token).await?;
     let remote_count = remote_files.keys().filter(|p| !should_skip_path(p)).count();
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
@@ -1496,7 +1576,7 @@ pub async fn run_quick_count_check(
     });
 
     // Count local files in the pack's folders (fast, no SHA)
-    let local_count = count_local_files(&textures_path, &PackOwnership::new(&remote_files, None))?;
+    let local_count = count_local_files_in(&layout, &PackOwnership::new(&remote_files, None))?;
 
     let counts_match = local_count == remote_count;
 
@@ -1520,10 +1600,11 @@ pub async fn analyze_full_sync(
     textures_dir: String,
     github_token: Option<String>,
     last_sync_commit: Option<String>,
+    pack: Option<PackTarget>,
     window: Window,
 ) -> Result<SyncAnalysis, String> {
-    let textures_path = PathBuf::from(&textures_dir);
-    let slus_path = textures_path.join(SLUS_FOLDER);
+    let (layout, git_ref, last_sync_commit) = resolve_target(&textures_dir, pack.as_ref(), last_sync_commit)?;
+    let git_ref = git_ref.as_str();
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
         stage: "fetching".to_string(),
@@ -1533,7 +1614,7 @@ pub async fn analyze_full_sync(
     });
 
     // Fetch GitHub tree
-    let (remote_files, commit_sha) = fetch_github_tree(&github_token).await?;
+    let (remote_files, commit_sha) = fetch_github_tree(git_ref, &github_token).await?;
     let remote_count = remote_files.keys().filter(|p| !should_skip_path(p)).count();
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
@@ -1551,7 +1632,7 @@ pub async fn analyze_full_sync(
         total: None,
     });
 
-    let local_files = build_local_file_map(&textures_path)?;
+    let local_files = build_local_file_map_in(&layout)?;
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
         stage: "scanning".to_string(),
@@ -1591,7 +1672,7 @@ pub async fn analyze_full_sync(
 
         // Check normal path
         if local_files.contains_key(path) {
-            let local_path = slus_path.join(path);
+            let local_path = layout.local_path(path);
             if let Ok(local_sha) = compute_git_blob_sha_with_normalization(&local_path, Some(remote_sha)) {
                 if &local_sha == remote_sha {
                     continue; // Up to date
@@ -1605,7 +1686,7 @@ pub async fn analyze_full_sync(
         // Check disabled version
         let disabled_path = get_disabled_path(path);
         if local_files.contains_key(&disabled_path) {
-            let local_path = slus_path.join(&disabled_path);
+            let local_path = layout.local_path(&disabled_path);
             if let Ok(local_sha) = compute_git_blob_sha_with_normalization(&local_path, Some(remote_sha)) {
                 if &local_sha == remote_sha {
                     continue; // Up to date (disabled)
@@ -1651,10 +1732,12 @@ pub async fn execute_analyzed_sync(
     files_to_delete: Vec<String>,
     commit_sha: String,
     github_token: Option<String>,
+    pack: Option<PackTarget>,
     window: Window,
 ) -> Result<SyncResult, String> {
-    let textures_path = PathBuf::from(&textures_dir);
-    let slus_path = textures_path.join(SLUS_FOLDER);
+    let (layout, git_ref, _) = resolve_target(&textures_dir, pack.as_ref(), None)?;
+    let git_ref = git_ref.as_str();
+    let _lock = lock_for(&layout, "sync")?;
 
     // Combine add and replace into single download list
     let mut files_to_download: Vec<SyncFile> = Vec::new();
@@ -1684,12 +1767,12 @@ pub async fn execute_analyzed_sync(
         });
 
         let dest_path = if file.to_disabled {
-            slus_path.join(get_disabled_path(&file.path))
+            layout.local_path(&get_disabled_path(&file.path))
         } else {
-            slus_path.join(&file.path)
+            layout.local_path(&file.path)
         };
 
-        download_file(&client, &file.path, &dest_path, &github_token).await?;
+        download_file(&client, git_ref, &file.path, &dest_path, &github_token).await?;
         downloaded += 1;
     }
 
@@ -1704,13 +1787,13 @@ pub async fn execute_analyzed_sync(
             total: Some(delete_count),
         });
 
-        let file_path = slus_path.join(path);
+        let file_path = layout.local_path(path);
         if file_path.exists() {
             fs::remove_file(&file_path)
                 .map_err(|e| format!("Failed to delete {}: {}", path, e))?;
             deleted += 1;
 
-            remove_emptied_folders(&slus_path, &file_path);
+            remove_emptied_folders(&layout.root_for(path), &file_path);
         }
     }
 
@@ -1724,13 +1807,62 @@ pub async fn execute_analyzed_sync(
         total: None,
     });
 
+    let pack_folder = finish_pack_sync(&layout, git_ref, &commit_sha, &github_token).await?;
+
     Ok(SyncResult {
         files_downloaded: downloaded,
         files_deleted: deleted,
         files_renamed: 0,
         files_skipped: 0,
         new_commit_sha: commit_sha,
+        pack_folder,
     })
+}
+
+/// The layout, the ref to sync to, and the last synced commit for a sync command.
+/// The PCSX2 target (no pack) syncs `main` under `<dir>/<SLUS>`, as it always has. The
+/// PenguinScreen2 target syncs the pack's ref into its pack folder, and its own install
+/// record names the last synced commit.
+fn resolve_target(
+    textures_dir: &str,
+    pack: Option<&PackTarget>,
+    last_sync_commit: Option<String>,
+) -> Result<(Layout, String, Option<String>), String> {
+    let layout = Layout::resolve(&PathBuf::from(textures_dir), pack)?;
+    match pack {
+        None => Ok((layout, "main".to_string(), last_sync_commit)),
+        Some(p) => {
+            let recorded = read_marker(layout.slus(), &p.base).map(|m| m.commit);
+            Ok((layout, p.git_ref.clone(), recorded.or(last_sync_commit)))
+        }
+    }
+}
+
+/// The PenguinScreen2 target holds the pack's lock while it changes files.
+fn lock_for(layout: &Layout, purpose: &str) -> Result<Option<PackLock>, String> {
+    match layout {
+        Layout::Slus { .. } => Ok(None),
+        Layout::Pack { slus, base, .. } => acquire_lock(slus, base, purpose).map(Some),
+    }
+}
+
+/// After a PenguinScreen2 sync: name the pack folder after the version now installed.
+async fn finish_pack_sync(layout: &Layout, git_ref: &str, commit_sha: &str, token: &Option<String>) -> Result<Option<String>, String> {
+    let (slus, base) = match layout {
+        Layout::Slus { .. } => return Ok(None),
+        Layout::Pack { slus, base, .. } => (slus, base),
+    };
+    let (_, commit_date) = get_commit_details_with_token(commit_sha, token).await?;
+    let version = pack_version(git_ref, commit_sha, &commit_date);
+    let folder = pack_folder_name(base, &version)?;
+    finish_sync(slus, base, &PackMarker {
+        base: base.clone(),
+        git_ref: git_ref.to_string(),
+        commit: commit_sha.to_string(),
+        version,
+        folder: folder.clone(),
+    })?;
+    Ok(Some(folder))
 }
 
 #[cfg(test)]
@@ -1928,6 +2060,107 @@ mod tests {
         fs::remove_file(slus.join("replacements/teams/a.png")).unwrap();
         assert_eq!(remove_emptied_folders(&slus, &slus.join("replacements/teams/a.png")), 0);
         assert!(slus.join("replacements/teams/-b.png").is_file());
+        let _ = fs::remove_dir_all(&textures);
+    }
+
+    // --- the PenguinScreen2 target ---------------------------------------------------
+
+    const PS2_BASE: &str = "madden09deluxe-0-6-1";
+    const PS2_FOLDER: &str = "madden09deluxe-0-6-1--v0.6.1-beta";
+
+    /// An emulator texture folder with this pack installed, another version's pack, the
+    /// emulator's dumps, and the pack's other files beside replacements/.
+    fn ps2_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let textures = std::env::temp_dir().join(format!("sync-ps2-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&textures);
+        let slus = textures.join(SLUS_FOLDER);
+        let files = [
+            format!("replacements/{}/teams/a.png", PS2_FOLDER),
+            format!("replacements/{}/teams/stale.png", PS2_FOLDER),
+            format!("replacements/{}/- 1 2 user-customs/u.png", PS2_FOLDER),
+            format!("{}/alternates/c.png", PS2_BASE),
+            format!("{}/JSGME README.txt", PS2_BASE),
+            format!("{}/MODS/m/replacements/x.png", PS2_BASE),
+            format!("{}/.pack-install.json", PS2_BASE),
+            "replacements/madden09deluxe-0-6--v0.6-beta/teams/a.png".to_string(),
+            "replacements/my-pack--v1/y.png".to_string(),
+            "dumps/d.png".to_string(),
+        ];
+        for rel in &files {
+            let path = slus.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, rel).unwrap();
+        }
+        (textures, slus)
+    }
+
+    fn ps2_layout(textures: &Path) -> Layout {
+        let pack = PackTarget { base: PS2_BASE.to_string(), git_ref: "v0.6.1-beta".to_string() };
+        Layout::resolve(textures, Some(&pack)).unwrap()
+    }
+
+    #[test]
+    fn penguinscreen2_scan_sees_only_its_own_pack() {
+        let (textures, _slus) = ps2_fixture("scan");
+        let local = build_local_file_map_in(&ps2_layout(&textures)).unwrap();
+        let keys: BTreeSet<String> = local.keys().cloned().collect();
+        let want: BTreeSet<String> = ["replacements/teams/a.png", "replacements/teams/stale.png", "alternates/c.png"]
+            .iter().map(|s| s.to_string()).collect();
+        assert_eq!(keys, want, "the scan must see this pack's files under the repository's own paths, and nothing else");
+        let _ = fs::remove_dir_all(&textures);
+    }
+
+    #[test]
+    fn penguinscreen2_full_sync_touches_only_its_own_pack() {
+        let (textures, slus) = ps2_fixture("full");
+        let layout = ps2_layout(&textures);
+        let local = build_local_file_map_in(&layout).unwrap();
+        let now = tree(&["replacements/teams/a.png", "alternates/c.png", "JSGME README.txt", "MODS/m/replacements/x.png"]);
+        let deletions = sorted(select_files_to_delete(&local, &now, &PackOwnership::new(&now, None), true));
+        assert_eq!(deletions, vec!["replacements/teams/stale.png".to_string()]);
+        for rel in &deletions {
+            let path = layout.local_path(rel);
+            fs::remove_file(&path).unwrap();
+            remove_emptied_folders(&layout.root_for(rel), &path);
+        }
+        assert!(!slus.join("replacements").join(PS2_FOLDER).join("teams/stale.png").exists());
+        assert!(slus.join("replacements").join(PS2_FOLDER).join("teams/a.png").is_file());
+        for kept in ["replacements/madden09deluxe-0-6--v0.6-beta/teams/a.png", "replacements/my-pack--v1/y.png", "dumps/d.png"] {
+            assert!(slus.join(kept).is_file(), "sync touched {}", kept);
+        }
+        // A download lands in the pack folder, or beside replacements/ for the pack's other files.
+        assert_eq!(layout.local_path("replacements/teams/new.png"), slus.join("replacements").join(PS2_FOLDER).join("teams/new.png"));
+        assert_eq!(layout.local_path("alternates/new.png"), slus.join(PS2_BASE).join("alternates/new.png"));
+        // The quick count agrees with the repository once the stale file is gone.
+        let remote_count = now.keys().filter(|p| !should_skip_path(p)).count();
+        assert_eq!(count_local_files_in(&layout, &PackOwnership::new(&now, None)).unwrap(), remote_count);
+        let _ = fs::remove_dir_all(&textures);
+    }
+
+    #[test]
+    fn penguinscreen2_emptied_folder_walk_stops_at_the_pack_folder() {
+        let (textures, slus) = ps2_fixture("walk");
+        let layout = ps2_layout(&textures);
+        let pack_dir = slus.join("replacements").join(PS2_FOLDER);
+        for rel in ["replacements/teams/a.png", "replacements/teams/stale.png"] {
+            let path = layout.local_path(rel);
+            fs::remove_file(&path).unwrap();
+            remove_emptied_folders(&layout.root_for(rel), &path);
+        }
+        assert!(!pack_dir.join("teams").exists());
+        assert!(pack_dir.is_dir(), "the pack folder itself must never be removed by a sync");
+        let _ = fs::remove_dir_all(&textures);
+    }
+
+    #[test]
+    fn pcsx2_target_scan_is_unchanged() {
+        // The old target through the new layout reads exactly what the old scan read.
+        let (textures, slus) = fixture("pcsx2-same");
+        let mut old = HashMap::new();
+        build_local_file_map_recursive(&slus, &slus, &mut old).unwrap();
+        let new = build_local_file_map_in(&Layout::resolve(&textures, None).unwrap()).unwrap();
+        assert_eq!(new, old);
+        assert!(!new.is_empty());
         let _ = fs::remove_dir_all(&textures);
     }
 }

@@ -7,6 +7,7 @@ import SyncTab from "./components/SyncTab";
 import SyncDisclaimerDialog from "./components/SyncDisclaimerDialog";
 import AppOutdatedModal from "./components/AppOutdatedModal";
 import FetchErrorModal from "./components/FetchErrorModal";
+import type { PackTarget, LaunchRequest } from "./packTarget";
 
 interface AppState {
   textures_path: string | null;
@@ -15,6 +16,7 @@ interface AppState {
   last_sync_timestamp: string | null;
   github_token: string | null;
   sync_disclaimer_acknowledged: boolean;
+  pack_target: PackTarget | null;
 }
 
 interface InstallerData {
@@ -42,6 +44,9 @@ function App() {
   const [syncDisclaimerAcknowledged, setSyncDisclaimerAcknowledged] = useState(false);
   const [showSyncDisclaimer, setShowSyncDisclaimer] = useState(false);
   const [stateLoaded, setStateLoaded] = useState(false);
+  const [packTarget, setPackTarget] = useState<PackTarget | null>(null);
+  const [lockedByLauncher, setLockedByLauncher] = useState(false);
+  const [launchError, setLaunchError] = useState<string | null>(null);
 
   // App version and installer data
   const [appVersion, setAppVersion] = useState<string | null>(null);
@@ -63,6 +68,33 @@ function App() {
         setLastSyncTimestamp(state.last_sync_timestamp);
         setGithubToken(state.github_token);
         setSyncDisclaimerAcknowledged(state.sync_disclaimer_acknowledged || false);
+        setPackTarget(state.pack_target || null);
+
+        // A launcher that started this app names the folder, the pack and its release;
+        // that replaces the saved choice and the player is not asked for them.
+        try {
+          const request = await invoke<LaunchRequest | null>("get_launch_request");
+          if (request) {
+            setTexturesDir(request.texturesDir);
+            setPackTarget(request.pack);
+            setLockedByLauncher(true);
+            await invoke("set_textures_path", { path: request.texturesDir });
+            await invoke("set_pack_target", { pack: request.pack });
+            // Open on Sync when that pack is already installed, on Install when it is not.
+            const installed = await invoke<boolean>("check_existing_pack", {
+              texturesDir: request.texturesDir,
+              base: request.pack.base,
+            });
+            if (installed) {
+              setInitialSetupDone(true);
+              setActiveTab("sync");
+            } else {
+              setActiveTab("install");
+            }
+          }
+        } catch (e) {
+          setLaunchError(String(e));
+        }
 
         // If setup is done, default to sync tab
         if (state.initial_setup_done) {
@@ -177,6 +209,16 @@ function App() {
       await invoke("set_textures_path", { path: dir });
     } catch (e) {
       console.error("Failed to save textures path:", e);
+    }
+  };
+
+  // Save the install target when the player changes it
+  const handlePackTargetChange = async (pack: PackTarget | null) => {
+    setPackTarget(pack);
+    try {
+      await invoke("set_pack_target", { pack });
+    } catch (e) {
+      console.error("Failed to save the install target:", e);
     }
   };
 
@@ -298,6 +340,12 @@ function App() {
       <div className="max-w-xl mx-auto space-y-6 flex-1">
         <Header version={appVersion || undefined} />
 
+        {launchError && (
+          <div className="p-3 bg-red-900/30 border border-red-800 rounded text-red-300 text-sm">
+            The launcher's request could not be used: {launchError}
+          </div>
+        )}
+
         {/* Tabs */}
         <div className="flex gap-1 border-b border-zinc-700">
           <TabButton
@@ -330,6 +378,10 @@ function App() {
                 setTexturesDir={handleTexturesDirChange}
                 gitAvailable={gitAvailable}
                 gitError={gitError}
+                packTarget={packTarget}
+                onPackTargetChange={handlePackTargetChange}
+                lockedByLauncher={lockedByLauncher}
+                githubToken={githubToken}
                 onInstallComplete={handleInstallComplete}
               />
 
@@ -362,6 +414,7 @@ function App() {
                 lastSyncCommit={lastSyncCommit}
                 lastSyncTimestamp={lastSyncTimestamp}
                 githubToken={githubToken}
+                packTarget={packTarget}
                 onSyncComplete={handleSyncComplete}
                 onTokenChange={handleTokenChange}
               />

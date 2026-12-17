@@ -1,3 +1,4 @@
+use super::pack_target::{acquire_lock, pack_exists, pack_folder_name, pack_version, place_pack, validate_base, PackMarker, PackTarget};
 use crate::config::{REPO_URL, SLUS_FOLDER, SPARSE_PATH, TEMP_DIR_NAME};
 use regex::Regex;
 use serde::Serialize;
@@ -671,14 +672,15 @@ fn run_git_with_pty(
     Ok((exit_code == 0, error_context))
 }
 
-/// Run the git sparse checkout installation
-#[tauri::command]
-pub async fn start_installation(textures_dir: String, window: Window) -> Result<(), String> {
-    let git_path = get_git_path()?;
-    let textures_path = PathBuf::from(&textures_dir);
-    let temp_path = textures_path.join(TEMP_DIR_NAME);
-    let final_path = textures_path.join(SLUS_FOLDER);
-
+/// Download the pack's game folder into `temp_path` with a sparse clone. `clone_options`
+/// go before the repository URL (the PenguinScreen2 install passes `--branch <ref>`).
+/// Returns the downloaded game folder, `<temp>/textures/<SLUS>`.
+fn sparse_download(
+    git_path: &str,
+    temp_path: &PathBuf,
+    clone_options: &[&str],
+    window: &Window,
+) -> Result<PathBuf, String> {
     // Emit initial progress
     let _ = window.emit(
         "install-progress",
@@ -691,13 +693,13 @@ pub async fn start_installation(textures_dir: String, window: Window) -> Result<
 
     // Clean up any existing temp directory
     if temp_path.exists() {
-        fs::remove_dir_all(&temp_path)
+        fs::remove_dir_all(temp_path)
             .map_err(|e| format!("Failed to clean temp directory: {}", e))?;
     }
 
     // Create temp directory (only on macOS/Linux - on Windows, git clone will create it)
     #[cfg(not(target_os = "windows"))]
-    fs::create_dir_all(&temp_path)
+    fs::create_dir_all(temp_path)
         .map_err(|e| format!("Failed to create temp directory: {}", e))?;
 
     // Stage 1: Clone with sparse checkout (this is quick - just metadata)
@@ -710,25 +712,20 @@ pub async fn start_installation(textures_dir: String, window: Window) -> Result<
         },
     );
 
+    let mut clone_args: Vec<&str> = vec!["clone", "--depth=1", "--filter=blob:none", "--sparse", "--progress"];
+    clone_args.extend_from_slice(clone_options);
+    clone_args.extend_from_slice(&[REPO_URL, "."]);
     let (clone_success, clone_output) = run_git_with_pty(
-        &git_path,
-        &[
-            "clone",
-            "--depth=1",
-            "--filter=blob:none",
-            "--sparse",
-            "--progress",
-            REPO_URL,
-            ".",
-        ],
-        &temp_path,
-        &window,
+        git_path,
+        &clone_args,
+        temp_path,
+        window,
         "cloning",
         false, // Don't detect stages - keep showing "Initializing repository..."
     )?;
 
     if !clone_success {
-        let _ = fs::remove_dir_all(&temp_path);
+        let _ = fs::remove_dir_all(temp_path);
         let error_msg = if clone_output.is_empty() {
             "Git clone has failed. Please check your internet connection.".to_string()
         } else {
@@ -748,16 +745,16 @@ pub async fn start_installation(textures_dir: String, window: Window) -> Result<
     );
 
     let (checkout_success, checkout_output) = run_git_with_pty(
-        &git_path,
+        git_path,
         &["sparse-checkout", "set", SPARSE_PATH],
-        &temp_path,
-        &window,
+        temp_path,
+        window,
         "downloading",
         true, // Detect stages - show compressing/downloading/extracting
     )?;
 
     if !checkout_success {
-        let _ = fs::remove_dir_all(&temp_path);
+        let _ = fs::remove_dir_all(temp_path);
         let error_msg = if checkout_output.is_empty() {
             "Sparse checkout failed.".to_string()
         } else {
@@ -765,6 +762,29 @@ pub async fn start_installation(textures_dir: String, window: Window) -> Result<
         };
         return Err(error_msg);
     }
+
+    let source_path = temp_path.join("textures").join(SLUS_FOLDER);
+
+    if !source_path.exists() {
+        let _ = fs::remove_dir_all(temp_path);
+        return Err(format!(
+            "Expected folder {} not found in repository",
+            SPARSE_PATH
+        ));
+    }
+
+    Ok(source_path)
+}
+
+/// Run the git sparse checkout installation
+#[tauri::command]
+pub async fn start_installation(textures_dir: String, window: Window) -> Result<(), String> {
+    let git_path = get_git_path()?;
+    let textures_path = PathBuf::from(&textures_dir);
+    let temp_path = textures_path.join(TEMP_DIR_NAME);
+    let final_path = textures_path.join(SLUS_FOLDER);
+
+    let source_path = sparse_download(&git_path, &temp_path, &[], &window)?;
 
     // Stage 3: Move folder to final location
     let _ = window.emit(
@@ -775,16 +795,6 @@ pub async fn start_installation(textures_dir: String, window: Window) -> Result<
             percent: Some(0),
         },
     );
-
-    let source_path = temp_path.join("textures").join(SLUS_FOLDER);
-
-    if !source_path.exists() {
-        let _ = fs::remove_dir_all(&temp_path);
-        return Err(format!(
-            "Expected folder {} not found in repository",
-            SPARSE_PATH
-        ));
-    }
 
     // Move the folder
     fs::rename(&source_path, &final_path)
@@ -818,3 +828,172 @@ pub async fn start_installation(textures_dir: String, window: Window) -> Result<
 
     Ok(())
 }
+
+/// Run a git command and return what it printed (for short queries such as `git log -1`)
+fn git_capture(git_path: &str, args: &[&str], dir: &PathBuf) -> Result<String, String> {
+    let mut cmd = Command::new(git_path);
+    #[cfg(not(target_os = "windows"))]
+    use_system_libraries(&mut cmd);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("Failed to run git: {}", e))?;
+    if !out.status.success() {
+        return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// What a PenguinScreen2 install put where
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackInstallResult {
+    /// The pack folder's name, `<base>--v<version>`
+    pub folder: String,
+    /// The pack folder's full path
+    pub folder_path: String,
+    /// The commit the pack was installed from
+    pub commit_sha: String,
+    pub version: String,
+}
+
+/// Install a release of the pack (a tag, or `main`) straight into PenguinScreen2's texture
+/// folder: `<dir>/<SLUS>/replacements/<base>--v<version>/` gets the pack's `replacements/`
+/// contents, and `<dir>/<SLUS>/<base>/` everything else it ships. See pack_target.rs.
+#[tauri::command]
+pub async fn start_pack_installation(textures_dir: String, pack: PackTarget, window: Window) -> Result<PackInstallResult, String> {
+    validate_base(&pack.base)?;
+    let git_ref = pack.git_ref.trim();
+    if git_ref.is_empty() || git_ref.starts_with('-') || git_ref.contains(char::is_whitespace) {
+        return Err(format!("'{}' is not a release tag or branch", pack.git_ref));
+    }
+    let git_path = get_git_path()?;
+    let textures_path = PathBuf::from(&textures_dir);
+    let slus = textures_path.join(SLUS_FOLDER);
+    let temp_path = textures_path.join(TEMP_DIR_NAME);
+
+    let _lock = acquire_lock(&slus, &pack.base, "install")?;
+    if pack_exists(&textures_path, &pack.base) {
+        return Err(format!("A texture pack for {} is already installed; back it up or delete it first", pack.base));
+    }
+
+    let _ = window.emit(
+        "install-progress",
+        ProgressPayload {
+            stage: "preparing".to_string(),
+            message: format!("Preparing installation of {} ({})...", pack.base, git_ref),
+            percent: Some(0),
+        },
+    );
+
+    let source_path = sparse_download(&git_path, &temp_path, &["--branch", git_ref], &window)?;
+
+    let commit_line = match git_capture(&git_path, &["log", "-1", "--format=%H %cI"], &temp_path) {
+        Ok(line) => line,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&temp_path);
+            return Err(e);
+        }
+    };
+    let (commit_sha, commit_date) = commit_line.split_once(' ').unwrap_or((commit_line.as_str(), ""));
+    let version = pack_version(git_ref, commit_sha, commit_date);
+    let folder = pack_folder_name(&pack.base, &version)?;
+
+    let _ = window.emit(
+        "install-progress",
+        ProgressPayload {
+            stage: "moving".to_string(),
+            message: format!("Moving the textures into {}...", folder),
+            percent: Some(0),
+        },
+    );
+
+    let marker = PackMarker {
+        base: pack.base.clone(),
+        git_ref: git_ref.to_string(),
+        commit: commit_sha.to_string(),
+        version: version.clone(),
+        folder: folder.clone(),
+    };
+    let placed = place_pack(&source_path, &slus, &pack.base, &folder, &marker);
+    let _ = fs::remove_dir_all(&temp_path);
+    let folder_path = placed?;
+
+    let _ = window.emit(
+        "install-progress",
+        ProgressPayload {
+            stage: "complete".to_string(),
+            message: format!("Installation complete! Textures installed to: {}", folder_path.display()),
+            percent: Some(100),
+        },
+    );
+
+    Ok(PackInstallResult {
+        folder,
+        folder_path: folder_path.to_string_lossy().to_string(),
+        commit_sha: commit_sha.to_string(),
+        version,
+    })
+}
+
+/// Git for Windows refuses paths over 260 characters unless `core.longpaths` is on, and a Madden 09 pack
+/// has files 161 characters deep under the texture folder (`textures/SLUS-21770/MODS/Eagles - White on
+/// Black  - Black Socks - Alt 1/replacements/...`). Under the launcher's folder
+/// (`%APPDATA%\Madden Deluxe Launcher\runtime\...\textures\_temp_<repo>\`, about 136 characters for a
+/// typical user name) the checkout failed with "Filename too long" and the install with "Sparse checkout
+/// failed" (Windows box, 2026-12-15). The environment pairs that turn it on for every git this process
+/// starts (git 2.31+ reads `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`, and passes
+/// them to the git it starts itself), after any the user's environment already holds.
+pub fn long_paths_env(existing_count: Option<&str>) -> Vec<(String, String)> {
+    let n: usize = existing_count.and_then(|c| c.trim().parse().ok()).unwrap_or(0);
+    vec![
+        (format!("GIT_CONFIG_KEY_{n}"), "core.longpaths".to_string()),
+        (format!("GIT_CONFIG_VALUE_{n}"), "true".to_string()),
+        ("GIT_CONFIG_COUNT".to_string(), (n + 1).to_string()),
+    ]
+}
+
+/// Turn `core.longpaths` on for every git this process starts (Windows only; see [`long_paths_env`]).
+/// Called once at start, before any thread or git exists.
+pub fn enable_git_long_paths() {
+    if cfg!(target_os = "windows") {
+        let existing = std::env::var("GIT_CONFIG_COUNT").ok();
+        for (k, v) in long_paths_env(existing.as_deref()) {
+            std::env::set_var(k, v);
+        }
+    }
+}
+
+#[cfg(test)]
+mod long_paths_tests {
+    use super::long_paths_env;
+
+    #[test]
+    fn long_paths_are_added_after_any_config_the_environment_already_has() {
+        let pairs = |c: Option<&str>| long_paths_env(c).into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>();
+        assert_eq!(pairs(None), ["GIT_CONFIG_KEY_0=core.longpaths", "GIT_CONFIG_VALUE_0=true", "GIT_CONFIG_COUNT=1"]);
+        assert_eq!(pairs(Some("2")), ["GIT_CONFIG_KEY_2=core.longpaths", "GIT_CONFIG_VALUE_2=true", "GIT_CONFIG_COUNT=3"]);
+        assert_eq!(pairs(Some("x")), ["GIT_CONFIG_KEY_0=core.longpaths", "GIT_CONFIG_VALUE_0=true", "GIT_CONFIG_COUNT=1"]);
+    }
+
+    /// The real git honours it: a checkout deeper than 260 characters fails without it and works with it
+    /// on Windows; elsewhere the setting is read and harmless.
+    #[test]
+    fn git_reads_the_long_paths_setting_from_the_environment() {
+        let Ok(out) = std::process::Command::new("git")
+            .args(["config", "--get", "core.longpaths"])
+            .envs(long_paths_env(None))
+            .output()
+        else {
+            return; // no git on this machine: nothing to ask
+        };
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true");
+    }
+}
+
