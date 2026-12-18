@@ -134,6 +134,18 @@ jobs:
             src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
             src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app
 
+      # The program looks for git in resources\mingit\x64\cmd beside the exe (get_git_path in
+      # src-tauri/src/commands/install.rs) before it tries a git on the PATH, so a Windows PC
+      # without Git installed needs the bundled MinGit (src-tauri/mingit, with its LICENSE.txt).
+      - name: Bundle MinGit (Windows Portable)
+        if: matrix.platform == 'windows-latest'
+        shell: bash
+        run: |
+          mkdir -p src-tauri/target/release/resources/mingit
+          cp -a src-tauri/mingit/x64 src-tauri/target/release/resources/mingit/
+          test -f src-tauri/target/release/resources/mingit/x64/cmd/git.exe
+          test -f src-tauri/target/release/resources/mingit/x64/LICENSE.txt
+
       # The artifact downloads as windows-<game>.texturedownloader.zip, the name a release
       # carries it under (the Madden Deluxe launcher fetches the downloader by that name).
       - name: Upload artifacts (Windows Portable)
