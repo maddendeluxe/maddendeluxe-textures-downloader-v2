@@ -357,7 +357,7 @@ pub fn place_pack(checkout: &Path, slus: &Path, base: &str, folder: &str, marker
     // runs is never in it, so a launcher never deletes it as the team's.
     let pack_record = pack_folder_manifest(&source, marker)?;
     fs::create_dir_all(&replacements).map_err(|e| format!("Failed to create {}: {}", replacements.display(), e))?;
-    fs::rename(&source, &dest).map_err(|e| format!("Failed to move the textures into {}: {}", dest.display(), e))?;
+    move_entry(&source, &dest).map_err(|e| format!("Failed to move the textures into {}: {}", dest.display(), e))?;
     // (where it is now, where it came from), for the undo.
     let mut placed: Vec<(PathBuf, PathBuf)> = vec![(dest.clone(), source.clone())];
     let result = place_extras(checkout, &extras, &mut placed).and_then(|()| {
@@ -376,8 +376,13 @@ fn place_extras(checkout: &Path, extras: &Path, placed: &mut Vec<(PathBuf, PathB
     fs::create_dir_all(extras).map_err(|e| format!("Failed to create {}: {}", extras.display(), e))?;
     let entries = fs::read_dir(checkout).map_err(|e| format!("Failed to read the download: {}", e))?;
     for entry in entries.filter_map(|e| e.ok()) {
+        // What a copy to another drive could not remove of its source stays in the download.
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') && name.ends_with(LEFTOVER_SUFFIX) {
+            continue;
+        }
         let to = extras.join(entry.file_name());
-        fs::rename(entry.path(), &to).map_err(|e| format!("Failed to move {}: {}", to.display(), e))?;
+        move_entry(&entry.path(), &to).map_err(|e| format!("Failed to move {}: {}", to.display(), e))?;
         placed.push((to, entry.path()));
     }
     Ok(())
@@ -388,7 +393,7 @@ fn place_extras(checkout: &Path, extras: &Path, placed: &mut Vec<(PathBuf, PathB
 /// side folder this install created, if that leaves it empty.
 fn undo_place(extras: &Path, placed: &[(PathBuf, PathBuf)]) {
     for (now, from) in placed.iter().rev() {
-        if fs::rename(now, from).is_err() {
+        if move_entry(now, from).is_err() {
             let kind = fs::symlink_metadata(now).map(|m| m.is_dir()).unwrap_or(false);
             let gone = if kind { fs::remove_dir_all(now) } else { fs::remove_file(now) };
             if let Err(e) = gone {
@@ -403,6 +408,124 @@ fn undo_place(extras: &Path, placed: &[(PathBuf, PathBuf)]) {
     if let Err(e) = fs::remove_dir(extras) {
         super::debug_log::log_line("install", &format!("undo: {} left in place: {}", extras.display(), e));
     }
+}
+
+// --- moving across drives -------------------------------------------------------------
+
+/// The end of the hidden name a copy to another drive has until it is checked.
+pub const COPY_SUFFIX: &str = ".downloader-copy";
+/// The end of the hidden name a source gets when it was copied but could not be removed.
+pub const LEFTOVER_SUFFIX: &str = ".downloader-leftover";
+
+/// Whether the system refused a rename because the two paths are on different drives
+/// (error 18 on Linux and macOS, 17 on Windows).
+fn crosses_drives(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(if cfg!(windows) { 17 } else { 18 })
+}
+
+/// Move a file or a folder: a rename where the system allows one. Where it refuses because
+/// `to` is on another drive (the pack folder is a link or a junction to one), the entry is
+/// copied beside `to` under a hidden name, every file's size is checked, the copy is put in
+/// place by a rename on that drive, and the source is removed. If the copy or its check
+/// fails, the partial copy is removed and the source is left as it was. Once the copy is in
+/// place the move has succeeded: a source that then cannot be removed is given a hidden name,
+/// so that nothing takes it for the entry, and logged.
+pub fn move_entry(from: &Path, to: &Path) -> std::io::Result<()> {
+    move_entry_with(&|a, b| fs::rename(a, b), from, to)
+}
+
+/// [`move_entry`] with its first rename handed in, so a test can answer "another drive".
+pub(crate) fn move_entry_with(
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    from: &Path,
+    to: &Path,
+) -> std::io::Result<()> {
+    match rename(from, to) {
+        Err(e) if crosses_drives(&e) => copy_across(from, to),
+        other => other,
+    }
+}
+
+fn copy_across(from: &Path, to: &Path) -> std::io::Result<()> {
+    let failed = |m: String| std::io::Error::new(std::io::ErrorKind::Other, m);
+    let (Some(parent), Some(name)) = (to.parent(), to.file_name()) else {
+        return Err(failed(format!("{} has no folder to copy into", to.display())));
+    };
+    let staged = parent.join(format!(".{}{}", name.to_string_lossy(), COPY_SUFFIX));
+    // An earlier copy that never finished.
+    remove_entry(&staged)?;
+    if let Err(e) = copy_tree(from, &staged).and_then(|()| same_sizes(from, &staged)) {
+        let _ = remove_entry(&staged);
+        return Err(failed(format!(
+            "{} and {} are on different drives, and the copy between them failed: {}",
+            from.display(),
+            parent.display(),
+            e
+        )));
+    }
+    if let Err(e) = fs::rename(&staged, to) {
+        let _ = remove_entry(&staged);
+        return Err(e);
+    }
+    if let Err(e) = remove_entry(from) {
+        let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let hidden = from.with_file_name(format!(".{}{}", name, LEFTOVER_SUFFIX));
+        let set_aside = if fs::rename(from, &hidden).is_ok() { format!("; it is now {}", hidden.display()) } else { String::new() };
+        super::debug_log::log_line(
+            "install",
+            &format!("moved to {}, but the source {} could not be removed ({}){}", to.display(), from.display(), e, set_aside),
+        );
+    }
+    Ok(())
+}
+
+/// Remove a file, a link or a folder with everything in it; nothing there is not an error.
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    if meta.is_dir() {
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else if meta.is_file() {
+        fs::copy(from, to).map(|_| ())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("{} is a link, which is not copied to another drive", from.display()),
+        ))
+    }
+}
+
+/// Every file under `from` is under `copy` with the same size.
+fn same_sizes(from: &Path, copy: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    if meta.is_dir() {
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            same_sizes(&entry.path(), &copy.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    let copied = fs::symlink_metadata(copy)?;
+    if !copied.is_file() || copied.len() != meta.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("{} is not complete in the copy", from.display()),
+        ));
+    }
+    Ok(())
 }
 
 /// One file the install put in the side folder.
@@ -609,11 +732,11 @@ pub fn backup_pack(textures_dir: &Path, base: &str) -> Result<String, String> {
     let backup_repl = backup.join(REPLACEMENTS);
     fs::create_dir_all(&backup_repl).map_err(|e| format!("Failed to create {}: {}", backup.display(), e))?;
     for folder in find_pack_folders(&slus.join(REPLACEMENTS), base) {
-        fs::rename(slus.join(REPLACEMENTS).join(&folder), backup_repl.join(&folder))
+        move_entry(&slus.join(REPLACEMENTS).join(&folder), &backup_repl.join(&folder))
             .map_err(|e| format!("Failed to back up {}: {}", folder, e))?;
     }
     if slus.join(base).exists() {
-        fs::rename(slus.join(base), backup.join(base)).map_err(|e| format!("Failed to back up {}: {}", base, e))?;
+        move_entry(&slus.join(base), &backup.join(base)).map_err(|e| format!("Failed to back up {}: {}", base, e))?;
     }
     Ok(name)
 }
@@ -627,6 +750,7 @@ pub fn delete_pack(textures_dir: &Path, base: &str) -> Result<(), String> {
     if slus.join(base).exists() {
         fs::remove_dir_all(slus.join(base)).map_err(|e| format!("Failed to delete {}: {}", base, e))?;
     }
+    super::pack_fetch::remove_staging(&slus, base);
     Ok(())
 }
 

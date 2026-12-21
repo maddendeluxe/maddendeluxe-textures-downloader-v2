@@ -3,6 +3,7 @@ pub mod debug_log;
 pub mod filesystem;
 pub mod install;
 pub mod open_external;
+pub mod pack_fetch;
 pub mod pack_target;
 pub mod state;
 pub mod sync;

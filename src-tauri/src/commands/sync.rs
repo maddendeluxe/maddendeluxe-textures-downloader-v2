@@ -1029,7 +1029,7 @@ async fn run_incremental_sync(
                             }
 
                             // Move the file
-                            fs::rename(&old_local_path, &new_local_path)
+                            super::pack_target::move_entry(&old_local_path, &new_local_path)
                                 .map_err(|e| format!("Failed to rename {}: {}", old_rel_path, e))?;
                             renamed += 1;
 

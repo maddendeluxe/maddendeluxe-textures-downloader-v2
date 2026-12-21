@@ -983,3 +983,168 @@ fn p5_a_file_put_in_the_pack_folder_during_the_install_is_never_recorded() {
     assert_eq!(fs::read_to_string(dest.join("race-dropped.png")).unwrap(), "PLAYER");
     let _ = fs::remove_dir_all(&root);
 }
+
+// --- a pack folder on another drive ---------------------------------------------------
+
+/// What the system answers a rename with when the two paths are on different drives.
+fn another_drive(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from_raw_os_error(if cfg!(windows) { 17 } else { 18 }))
+}
+
+#[test]
+fn a_move_the_system_refuses_for_another_drive_is_made_by_a_checked_copy() {
+    let root = scratch("across");
+    let from = root.join("download").join("replacements");
+    write(&from.join("general/a.png"), "a");
+    write(&from.join("general/deep/b.png"), "bb");
+    write(&from.join("teams/c.png"), "ccc");
+    let to = root.join("card").join("replacements").join("pack--v1");
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    // What an earlier copy that never finished left under the hidden name.
+    write(&to.parent().unwrap().join(format!(".pack--v1{}", COPY_SUFFIX)).join("stale.png"), "stale");
+
+    move_entry_with(&another_drive, &from, &to).unwrap();
+
+    let expected: BTreeSet<String> = ["general/a.png", "general/deep/b.png", "teams/c.png"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(files_under(&to), expected);
+    assert_eq!(fs::read_to_string(to.join("general/deep/b.png")).unwrap(), "bb");
+    assert!(!from.exists(), "the source is removed once the copy is in place");
+    let left: Vec<String> = fs::read_dir(to.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(left, ["pack--v1"], "no hidden copy is left");
+
+    // One file moves the same way, and takes the place of a file already there.
+    let (file, over) = (root.join("one.png"), root.join("card").join("one.png"));
+    write(&file, "new");
+    write(&over, "old");
+    move_entry_with(&another_drive, &file, &over).unwrap();
+    assert_eq!(fs::read_to_string(&over).unwrap(), "new");
+    assert!(!file.exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_copy_to_another_drive_that_fails_leaves_the_source_and_no_partial_copy() {
+    let root = scratch("across-fails");
+    let from = root.join("download").join("replacements");
+    write(&from.join("general/a.png"), "a");
+    write(&from.join("teams/c.png"), "ccc");
+    // The target is a folder that already holds something: the copy cannot be put in place.
+    let to = root.join("card").join("pack--v1");
+    write(&to.join("players.png"), "the player's");
+
+    assert!(move_entry_with(&another_drive, &from, &to).is_err());
+
+    assert_eq!(files_under(&from).len(), 2, "the source is as it was");
+    assert_eq!(fs::read_to_string(to.join("players.png")).unwrap(), "the player's");
+    let left: Vec<String> = fs::read_dir(root.join("card")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(left, ["pack--v1"], "the partial copy is removed");
+
+    // Any other refusal is passed on as it is, and nothing is copied.
+    let denied = |_: &Path, _: &Path| -> std::io::Result<()> { Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)) };
+    let fresh = root.join("card").join("fresh--v1");
+    let e = move_entry_with(&denied, &from, &fresh).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(!fresh.exists());
+    assert_eq!(files_under(&from).len(), 2);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A source that cannot be removed once its copy is in place: the move has succeeded all the
+/// same, and what is left of the source loses the entry's name.
+#[cfg(unix)]
+#[test]
+fn a_source_that_cannot_be_removed_after_the_copy_does_not_undo_the_move() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = scratch("across-kept");
+    let from = root.join("download").join("replacements");
+    write(&from.join("general/a.png"), "a");
+    write(&from.join("locked/b.png"), "bb");
+    // Nothing can be removed from a folder that may not be written.
+    fs::set_permissions(from.join("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+    let to = root.join("card").join("pack--v1");
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+
+    let moved = move_entry_with(&another_drive, &from, &to);
+    let hidden = from.with_file_name(format!(".replacements{}", LEFTOVER_SUFFIX));
+    for dir in [hidden.join("locked"), from.join("locked")] {
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+    }
+    moved.unwrap();
+
+    let expected: BTreeSet<String> = ["general/a.png", "locked/b.png"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(files_under(&to), expected, "the copy is complete and in place");
+    assert!(!from.exists(), "what is left of the source no longer has the entry's name");
+    assert_eq!(fs::read_to_string(hidden.join("locked/b.png")).unwrap(), "bb", "it is kept under a hidden name");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// With PACK_TEST_OTHER_FS naming a folder on another filesystem than the temporary folder:
+/// git's checkout (in the textures folder) is installed into a pack folder that is a link to
+/// that filesystem, the pack is backed up across, and installed again.
+#[cfg(unix)]
+#[test]
+fn a_checkout_installs_into_a_pack_folder_linked_to_another_filesystem() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(other) = std::env::var_os("PACK_TEST_OTHER_FS") else {
+        eprintln!("SKIPPED: PACK_TEST_OTHER_FS names no folder on another filesystem");
+        return;
+    };
+    let other = PathBuf::from(other).join(format!("pack-target-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&other);
+    fs::create_dir_all(&other).unwrap();
+    let root = scratch("otherfs");
+    let (here, there) = (fs::metadata(&root).unwrap().dev(), fs::metadata(&other).unwrap().dev());
+    assert_ne!(here, there, "PACK_TEST_OTHER_FS must be another filesystem");
+    let (base, folder) = ("madden09deluxe-0-6-1", "madden09deluxe-0-6-1--v0.6.1-beta");
+
+    // The whole pack folder is a link: both the pack and its other files cross.
+    let textures = root.join("textures");
+    fs::create_dir_all(&textures).unwrap();
+    fs::create_dir_all(other.join("SLUS")).unwrap();
+    std::os::unix::fs::symlink(other.join("SLUS"), textures.join(SLUS_FOLDER)).unwrap();
+    let slus = textures.join(SLUS_FOLDER);
+    let src = checkout(&root.join("first"));
+    let placed = place_pack(&src, &slus, base, folder, &marker(folder)).unwrap();
+    assert_eq!(fs::metadata(&placed).unwrap().dev(), there);
+    assert_eq!(fs::read_to_string(placed.join("teams/a.png")).unwrap(), "replacements/teams/a.png");
+    assert_eq!(fs::read_to_string(slus.join(base).join("alternates/alt.png")).unwrap(), "alternates/alt.png");
+    assert!(!src.join("replacements").exists() && !src.join("alternates").exists(), "the checkout was moved, not copied");
+    assert!(read_marker(&slus, base).is_some());
+
+    // Only replacements is a link: the pack crosses, the backup brings it back across.
+    let slus2 = root.join("textures2").join(SLUS_FOLDER);
+    fs::create_dir_all(&slus2).unwrap();
+    fs::create_dir_all(other.join("repl")).unwrap();
+    std::os::unix::fs::symlink(other.join("repl"), slus2.join(REPLACEMENTS)).unwrap();
+    let src = checkout(&root.join("second"));
+    let placed = place_pack(&src, &slus2, base, folder, &marker(folder)).unwrap();
+    assert_eq!(fs::metadata(&placed).unwrap().dev(), there);
+    assert_eq!(fs::metadata(slus2.join(base).join("alternates/alt.png")).unwrap().dev(), here);
+    let backup = backup_pack(&root.join("textures2"), base).unwrap();
+    let kept = slus2.join(&backup).join(REPLACEMENTS).join(folder).join("teams/a.png");
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "replacements/teams/a.png");
+    assert_eq!(fs::metadata(&kept).unwrap().dev(), here);
+    assert!(find_pack_folders(&slus2.join(REPLACEMENTS), base).is_empty());
+
+    // A checkout with a folder nothing can be removed from: the install still finishes, with
+    // its records, and the checkout's leftover is not taken for a pack.
+    use std::os::unix::fs::PermissionsExt;
+    let slus3 = root.join("textures3").join(SLUS_FOLDER);
+    fs::create_dir_all(&slus3).unwrap();
+    fs::create_dir_all(other.join("repl3")).unwrap();
+    std::os::unix::fs::symlink(other.join("repl3"), slus3.join(REPLACEMENTS)).unwrap();
+    let src = checkout(&root.join("third"));
+    fs::set_permissions(src.join("replacements/teams"), fs::Permissions::from_mode(0o555)).unwrap();
+    let placed = place_pack(&src, &slus3, base, folder, &marker(folder));
+    for dir in [src.join("replacements/teams"), src.join(format!(".replacements{}", LEFTOVER_SUFFIX)).join("teams")] {
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+    }
+    let placed = placed.unwrap();
+    assert_eq!(fs::read_to_string(placed.join("teams/a.png")).unwrap(), "replacements/teams/a.png");
+    assert!(read_marker(&slus3, base).is_some(), "the install's record is written");
+    assert_eq!(find_pack_folders(&slus3.join(REPLACEMENTS), base), [folder]);
+    assert!(!slus3.join(base).join(format!(".replacements{}", LEFTOVER_SUFFIX)).exists(), "the leftover did not move with the other files");
+    eprintln!("RAN: two filesystems (place and back up)");
+    let _ = fs::remove_dir_all(&other);
+    let _ = fs::remove_dir_all(&root);
+}

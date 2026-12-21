@@ -53,6 +53,8 @@ For users of a PS2 mod that requires a massive folder of replacement textures, d
 
 The **First Time Setup** uses Git sparse checkout to efficiently download only the texture files you need (not the entire repository). This is faster and more reliable than downloading a massive zip file, which can fail or become corrupted. The installer automatically places textures in the correct location within your emulator's textures folder.
 
+An install for **PenguinScreen2** downloads the pack's files one by one, several at a time, straight onto the drive the texture pack folder is on, and checks every file as it arrives. A texture pack folder that is a link or a junction to another drive (an SD card, a second disk) works, nothing large is written to the drive of the textures folder in that case, and an install that was interrupted continues where it stopped. A drive without room for the pack is refused before anything is downloaded. If GitHub refuses that download, the install uses Git as described above. To use Git from the start, set the environment variable `TEXTURES_DOWNLOADER_INSTALL=git` before starting the app.
+
 <img src="assets/screenshot-install.jpg" alt="Screenshot of first time install screen." width="400">
 
 ### Mod Updater <a name="introduction--updater">

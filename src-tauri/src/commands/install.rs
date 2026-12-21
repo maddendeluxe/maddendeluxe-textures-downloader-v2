@@ -1,16 +1,18 @@
+use super::pack_fetch::{download_pack, FetchError, ProgressFn, Source, Staged, Step};
 use super::pack_target::{acquire_lock, pack_exists, pack_folder_name, pack_version, place_pack, validate_base, PackMarker, PackTarget};
 use crate::config::{REPO_URL, SLUS_FOLDER, SPARSE_PATH, TEMP_DIR_NAME};
 use regex::Regex;
 use serde::Serialize;
 use std::io::{BufReader, Read as IoRead};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::process::{Command, Stdio};
 #[cfg(target_os = "windows")]
 use std::process::Command;
 use std::fs;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{Emitter, Window};
+use tauri::{Emitter, Manager, Window};
 
 // Track running process PIDs so we can kill them on app exit
 static RUNNING_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -873,10 +875,8 @@ pub async fn start_pack_installation(textures_dir: String, pack: PackTarget, win
     if git_ref.is_empty() || git_ref.starts_with('-') || git_ref.contains(char::is_whitespace) {
         return Err(format!("'{}' is not a release tag or branch", pack.git_ref));
     }
-    let git_path = get_git_path()?;
     let textures_path = PathBuf::from(&textures_dir);
     let slus = textures_path.join(SLUS_FOLDER);
-    let temp_path = textures_path.join(TEMP_DIR_NAME);
 
     let _lock = acquire_lock(&slus, &pack.base, "install")?;
     if pack_exists(&textures_path, &pack.base) {
@@ -892,6 +892,42 @@ pub async fn start_pack_installation(textures_dir: String, pack: PackTarget, win
         },
     );
 
+    // File by file, onto the drive the pack folder is on (pack_fetch.rs). git where that is
+    // not possible, as before.
+    let with_git = std::env::var(TRANSPORT_ENV).map(|v| v.eq_ignore_ascii_case("git")).unwrap_or(false);
+    if !with_git {
+        match download_by_files(&slus, &pack.base, git_ref, &window).await {
+            Ok(staged) => {
+                let placed = place_download(&staged.checkout, &slus, &pack, git_ref, &staged.commit, &staged.commit_date, &window);
+                if placed.is_ok() {
+                    let _ = fs::remove_dir_all(&staged.staging);
+                }
+                return placed.map(|result| announce(result, &window));
+            }
+            Err(FetchError::Failed(e)) => return Err(e),
+            Err(FetchError::UseGit(why)) => {
+                super::debug_log::log_line("install", &format!("installing with git: {}", why));
+                let _ = window.emit(
+                    "install-progress",
+                    ProgressPayload {
+                        stage: "preparing".to_string(),
+                        message: format!("Downloading with git instead ({})...", why),
+                        percent: Some(0),
+                    },
+                );
+                // git downloads the whole pack again, into the textures folder, and nothing
+                // checks the room for that. What the file-by-file download staged is removed
+                // first, so that the two never take room side by side. That includes what an
+                // earlier, interrupted start left, also when GitHub refused before anything
+                // was downloaded this time: once git installs the pack, nothing comes back to
+                // the staging.
+                super::pack_fetch::remove_staging(&slus, &pack.base);
+            }
+        }
+    }
+
+    let git_path = get_git_path()?;
+    let temp_path = textures_path.join(TEMP_DIR_NAME);
     let source_path = sparse_download(&git_path, &temp_path, &["--branch", git_ref], &window)?;
 
     let commit_line = match git_capture(&git_path, &["log", "-1", "--format=%H %cI"], &temp_path) {
@@ -902,6 +938,64 @@ pub async fn start_pack_installation(textures_dir: String, pack: PackTarget, win
         }
     };
     let (commit_sha, commit_date) = commit_line.split_once(' ').unwrap_or((commit_line.as_str(), ""));
+    let placed = place_download(&source_path, &slus, &pack, git_ref, commit_sha, commit_date, &window);
+    let _ = fs::remove_dir_all(&temp_path);
+    let result = placed?;
+    // What a file-by-file download that did not finish left for this pack.
+    super::pack_fetch::remove_staging(&slus, &pack.base);
+    Ok(announce(result, &window))
+}
+
+/// Set to `git` to install with git even where the file-by-file download would do.
+const TRANSPORT_ENV: &str = "TEXTURES_DOWNLOADER_INSTALL";
+
+/// Download the pack file by file into its staging folder, reporting to the window. One
+/// message for each percent, not for each file: the window keeps every message.
+async fn download_by_files(slus: &Path, base: &str, git_ref: &str, window: &Window) -> Result<Staged, FetchError> {
+    let token = super::state::load_state(window.app_handle().clone()).ok().and_then(|state| state.github_token);
+    let shown = window.clone();
+    let last_percent = AtomicU32::new(u32::MAX);
+    let progress: ProgressFn = Arc::new(move |step| {
+        let (stage, message, percent) = match step {
+            Step::Listing => ("preparing", "Reading the texture pack's file list...".to_string(), 0),
+            Step::Checking => ("preparing", "Checking what is already downloaded...".to_string(), 0),
+            Step::Downloading { done_files, total_files, done_bytes, total_bytes } => {
+                let percent = if total_bytes == 0 { 100 } else { (done_bytes * 100 / total_bytes) as u32 };
+                if last_percent.swap(percent, Ordering::Relaxed) == percent {
+                    return;
+                }
+                (
+                    "downloading",
+                    format!(
+                        "Downloading textures: {} of {} files ({} of {} MB)",
+                        done_files,
+                        total_files,
+                        done_bytes / 1_000_000,
+                        total_bytes / 1_000_000
+                    ),
+                    percent,
+                )
+            }
+            Step::Copying { files } => ("downloading", format!("Writing {} files the pack ships more than once...", files), 100),
+        };
+        let _ = shown.emit(
+            "install-progress",
+            ProgressPayload { stage: stage.to_string(), message, percent: Some(percent) },
+        );
+    });
+    download_pack(&Source::github(token), git_ref, slus, base, &|folder: &Path| fs4::available_space(folder), progress).await
+}
+
+/// Put a downloaded game folder (git's checkout, or the file-by-file staging) in place.
+fn place_download(
+    checkout: &Path,
+    slus: &Path,
+    pack: &PackTarget,
+    git_ref: &str,
+    commit_sha: &str,
+    commit_date: &str,
+    window: &Window,
+) -> Result<PackInstallResult, String> {
     let version = pack_version(git_ref, commit_sha, commit_date);
     let folder = pack_folder_name(&pack.base, &version)?;
 
@@ -921,25 +1015,25 @@ pub async fn start_pack_installation(textures_dir: String, pack: PackTarget, win
         version: version.clone(),
         folder: folder.clone(),
     };
-    let placed = place_pack(&source_path, &slus, &pack.base, &folder, &marker);
-    let _ = fs::remove_dir_all(&temp_path);
-    let folder_path = placed?;
-
-    let _ = window.emit(
-        "install-progress",
-        ProgressPayload {
-            stage: "complete".to_string(),
-            message: format!("Installation complete! Textures installed to: {}", folder_path.display()),
-            percent: Some(100),
-        },
-    );
-
+    let folder_path = place_pack(checkout, slus, &pack.base, &folder, &marker)?;
     Ok(PackInstallResult {
         folder,
         folder_path: folder_path.to_string_lossy().to_string(),
         commit_sha: commit_sha.to_string(),
         version,
     })
+}
+
+fn announce(result: PackInstallResult, window: &Window) -> PackInstallResult {
+    let _ = window.emit(
+        "install-progress",
+        ProgressPayload {
+            stage: "complete".to_string(),
+            message: format!("Installation complete! Textures installed to: {}", result.folder_path),
+            percent: Some(100),
+        },
+    );
+    result
 }
 
 /// Git for Windows refuses paths over 260 characters unless `core.longpaths` is on, and a Madden 09 pack
