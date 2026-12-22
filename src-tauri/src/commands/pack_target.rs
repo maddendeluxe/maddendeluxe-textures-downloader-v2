@@ -249,6 +249,13 @@ impl Layout {
         }
     }
 
+    /// Whether a sync keeps the pack's `MODS/` current: the PenguinScreen2 target, where the launcher
+    /// only reads `<base>/MODS/` (a turned-on mod is copied into the pack folder). The PCSX2 target
+    /// leaves `MODS/` to JSGME.
+    pub fn syncs_mods(&self) -> bool {
+        matches!(self, Layout::Pack { .. })
+    }
+
     /// Where the pack's other files live (MODS/, alternates/, JSGME).
     pub fn extras(&self) -> PathBuf {
         match self {

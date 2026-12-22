@@ -23,6 +23,10 @@ use commands::{
     frontend_log, get_debug_log_path,
 };
 
+/// Said by `--help`, so a launcher can tell a build whose Sync runs without a GitHub token from an
+/// older one (whose window refused Sync without a token).
+pub const SYNC_NEEDS_NO_TOKEN: &str = "Sync needs no GitHub token (one is optional).";
+
 /// What to do before the window toolkit starts, from the command line and whether a display exists.
 /// `Some((exit_code, text))`: print `text` (stdout for 0, stderr otherwise) and exit. `None`: open the window.
 /// Without this a no-display start died in the toolkit with a Rust panic (exit 101) and no useful sentence.
@@ -37,7 +41,7 @@ fn early_exit(args: &[String], has_display: bool) -> Option<(i32, String)> {
     }
     if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
         return Some((0, format!(
-            "{name} {version}\n\nUsage: {name} [--target penguinscreen2 --textures-dir DIR --ref TAG [--pack-base NAME]] [--diagnose-open [URL]] [--help] [--version]\n\nOpens a window; it needs a graphical session."
+            "{name} {version}\n\nUsage: {name} [--target penguinscreen2 --textures-dir DIR --ref TAG [--pack-base NAME]] [--diagnose-open [URL]] [--help] [--version]\n\nOpens a window; it needs a graphical session.\n{SYNC_NEEDS_NO_TOKEN}"
         )));
     }
     if !has_display {
@@ -163,6 +167,13 @@ mod early_exit_tests {
         assert!(t.contains(env!("CARGO_PKG_VERSION")));
         assert_eq!(early_exit(&a(&["x", "--help"]), false).unwrap().0, 0);
         assert_eq!(early_exit(&a(&["x", "-h"]), true).unwrap().0, 0);
+    }
+
+    #[test]
+    fn help_says_sync_needs_no_token() {
+        let (_, t) = early_exit(&a(&["x", "--help"]), false).unwrap();
+        assert!(t.contains(super::SYNC_NEEDS_NO_TOKEN), "{t}");
+        assert!(t.contains("--target penguinscreen2"), "the launcher's older mark stays: {t}");
     }
 
     #[test]

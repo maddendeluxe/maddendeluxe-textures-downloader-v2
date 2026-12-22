@@ -70,7 +70,7 @@ Both modes will:
 - Rename/move files that were reorganized
 - Delete files that were removed from the project
 - Preserve your disabled textures (dash-prefixed files)
-- Never touch your `user-customs` folder
+- Never touch your `user-customs` folder inside `replacements`
 - Never touch files the mod did not put there, such as the emulator's own `dumps` folder or a texture folder you added yourself
 
 <img src="assets/screenshot-sync.jpg" alt="Screenshot of post-install sync screen." width="400">
@@ -90,6 +90,8 @@ This app is designed with texture customization in mind:
 ### The `user-customs` Folder
 
 Put all of your custom textures in the `user-customs` folder (inside the `replacements` folder). **The app will never modify, update, or delete anything in this folder.** This is the safe place for your personal textures and DLC content.
+
+With the PenguinScreen2 target, Sync also keeps the team's mods in the `MODS` folder up to date (their files sit in folders named `user-customs` too). Keep your own files out of the mod folders there: Sync may replace or remove them.
 
 ### Disabling Default Textures
 
@@ -232,7 +234,7 @@ commit, version and folder.
 ### Updating and Syncing <a name="usage--sync">
 
 1. Select the **Sync** tab
-2. Ensure your GitHub API Token is configured (instructions below)
+2. Optionally, add a GitHub API Token (instructions below)
 3. Choose your sync mode:
    - **Download New Content**: Fast, only downloads changes since last sync (recommended for regular use)
    - **Full Sync**: Compares all files, slower but thorough (use occasionally or when troubleshooting)
@@ -244,9 +246,11 @@ commit, version and folder.
 
 <img src="assets/screenshot-warning.png" alt="Screenshot of file deletion warning." width="400">
 
-#### GitHub API Token (Required for Sync)
+#### GitHub API Token (optional)
 
-A GitHub Personal Access Token is required for the sync features. Here's how to get one:
+Sync works without a token. Without one, GitHub allows 60 requests an hour from your address, and a sync uses a few
+(the texture files themselves are downloaded outside that limit). If the downloader says GitHub's limit was reached,
+wait for the time it names, or add a token, which lifts the limit. Here's how to get one:
 
 1. Create a free Github account, if needed, and generate a "Fine-Grained" API token. Go to Settings > Developer Settings > Personal Access Tokens > Fine-Grained Tokens > [Generate New Token](https://github.com/settings/personal-access-tokens/new?name=Textures+Downloader&description=Token+for+syncing+textures&expires_in=365).
 2. Give it a name (e.g., "PS2 Mod Textures Downloader")

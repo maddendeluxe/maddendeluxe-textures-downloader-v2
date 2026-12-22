@@ -107,9 +107,12 @@ function SyncTab({
   const [tokenInput, setTokenInput] = useState(githubToken || "");
   const [showToken, setShowToken] = useState(false);
   const [showOutput, setShowOutput] = useState(false);
-  const [tokenSectionExpanded, setTokenSectionExpanded] = useState(!githubToken);
-  const [showTokenRequired, setShowTokenRequired] = useState(false);
+  const [tokenSectionExpanded, setTokenSectionExpanded] = useState(false);
   const [quickCheckResult, setQuickCheckResult] = useState<QuickCheckResult | null>(null);
+  // Why the after-sync file count could not run (the sync itself finished), shown instead of a count.
+  const [countError, setCountError] = useState<string | null>(null);
+  // The last sync stopped with an error; stays set until the next sync starts (a status refresh does not clear it).
+  const [syncFailed, setSyncFailed] = useState(false);
   const [pendingAnalysis, setPendingAnalysis] = useState<SyncAnalysis | null>(null);
   const [showWarningDialog, setShowWarningDialog] = useState(false);
 
@@ -167,18 +170,14 @@ function SyncTab({
   };
 
   const handleRunSync = async () => {
-    // Check for GitHub token first
-    if (!githubToken) {
-      setShowTokenRequired(true);
-      setTokenSectionExpanded(true);
-      return;
-    }
-    setShowTokenRequired(false);
-
+    // A GitHub token is optional: without one GitHub allows 60 API requests an hour from
+    // this address, and a sync uses a few (the file downloads themselves are not counted).
     setSyncStatus("syncing");
     setProgressMessages([]);
     setSyncResult(null);
     setQuickCheckResult(null);
+    setCountError(null);
+    setSyncFailed(false);
     setErrorMessage(null);
     setShowOutput(true);
 
@@ -217,6 +216,7 @@ function SyncTab({
       }
     } catch (e) {
       setErrorMessage(`Sync failed: ${e}`);
+      setSyncFailed(true);
       setSyncStatus("error");
     }
   };
@@ -239,6 +239,7 @@ function SyncTab({
       await finishSync(result);
     } catch (e) {
       setErrorMessage(`Sync failed: ${e}`);
+      setSyncFailed(true);
       setSyncStatus("error");
     }
   };
@@ -252,8 +253,9 @@ function SyncTab({
         pack: packTarget,
       });
       setQuickCheckResult(quickCheck);
-    } catch (countError) {
-      console.error("Quick count check failed:", countError);
+    } catch (e) {
+      console.error("Quick count check failed:", e);
+      setCountError(String(e));
     }
 
     setSyncResult(result);
@@ -282,9 +284,6 @@ function SyncTab({
 
   const handleSaveToken = () => {
     onTokenChange(tokenInput);
-    if (tokenInput) {
-      setShowTokenRequired(false);
-    }
   };
 
   const isSyncing = syncStatus === "syncing";
@@ -300,7 +299,7 @@ function SyncTab({
           className="w-full flex items-center justify-between"
         >
           <div className="flex items-center gap-2">
-            <h3 className="text-sm font-medium text-zinc-300">GitHub API Token</h3>
+            <h3 className="text-sm font-medium text-zinc-300">GitHub API Token (optional)</h3>
             {githubToken && !tokenSectionExpanded && (
               <span className="text-xs text-green-400">configured</span>
             )}
@@ -317,7 +316,8 @@ function SyncTab({
         {tokenSectionExpanded && (
           <div className="mt-3 space-y-3">
             <p className="text-xs text-zinc-500">
-              Required. A free GitHub.com account is needed.
+              Optional. Without a token GitHub allows 60 checks an hour from your address, and a sync uses
+              a few; a token lifts that limit. A free GitHub.com account is needed for one.
               <a
                 href={TOKEN_URL}
                 onClick={openTokenPage}
@@ -468,21 +468,6 @@ function SyncTab({
         {isSyncing ? "Syncing..." : syncMode === "full" ? "Run Full Sync" : "Run Sync"}
       </button>
 
-      {/* Token required warning */}
-      {showTokenRequired && (
-        <div className="p-3 bg-yellow-900/30 border border-yellow-700 rounded text-yellow-300 text-sm">
-          A GitHub API key is required for syncing.{" "}
-          <a
-            href={TOKEN_URL}
-            onClick={openTokenPage}
-            className="text-blue-400 hover:text-blue-300 underline cursor-pointer"
-          >
-            Click here to generate an API token
-          </a>
-          .
-        </div>
-      )}
-
       {/* Error message */}
       {errorMessage && (
         <div className="p-3 bg-red-900/30 border border-red-800 rounded text-red-300 text-sm">
@@ -495,6 +480,7 @@ function SyncTab({
         <SyncProgress
           messages={progressMessages}
           isComplete={!isSyncing && syncResult !== null}
+          failed={syncFailed}
           result={syncResult}
         />
       )}
@@ -530,11 +516,19 @@ function SyncTab({
         </div>
       )}
 
+      {/* The sync finished but its file count could not run (for example GitHub's request limit) */}
+      {countError && syncResult && (syncStatus === "complete" || syncStatus === "idle") && (
+        <div className="p-3 rounded text-sm bg-yellow-900/30 border border-yellow-700 text-yellow-300">
+          The file count could not be checked: {countError}
+        </div>
+      )}
+
       {/* Info about sync behavior */}
       <div className="bg-zinc-900/50 border border-zinc-700 rounded-lg p-3 text-xs text-zinc-500">
         <p className="font-medium text-zinc-400 mb-1">About Sync</p>
         <ul className="space-y-1 list-disc list-inside">
-          <li>Files in <code className="text-zinc-400">user-customs/</code> are never modified</li>
+          <li>Files in a <code className="text-zinc-400">user-customs/</code> folder inside <code className="text-zinc-400">replacements/</code> are never modified</li>
+          <li>The team's mods in <code className="text-zinc-400">MODS/</code> may be updated: keep your own files out of them</li>
           <li>Disabled textures (dash-prefixed) stay disabled but get updated</li>
           <li>Deleted textures are removed (including disabled versions)</li>
           <li>Renamed textures are moved (preserving disabled state)</li>

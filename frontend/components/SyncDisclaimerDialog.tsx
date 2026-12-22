@@ -32,7 +32,10 @@ function SyncDisclaimerDialog({ onAcknowledge }: SyncDisclaimerDialogProps) {
             Sync mode will delete textures that differ from the mod's repo.
           </p>
           <p>
-            Put all of your custom textures in the <code className="bg-zinc-700 px-1.5 py-0.5 rounded text-zinc-200">user-customs</code> folder. The sync will never modify anything in that folder.
+            Put all of your custom textures in the <code className="bg-zinc-700 px-1.5 py-0.5 rounded text-zinc-200">user-customs</code> folder inside <code className="bg-zinc-700 px-1.5 py-0.5 rounded text-zinc-200">replacements</code>. The sync will never modify anything in that folder.
+          </p>
+          <p>
+            Sync may update the team's mods in the <code className="bg-zinc-700 px-1.5 py-0.5 rounded text-zinc-200">MODS</code> folder, so keep your own files out of the mod folders there.
           </p>
           <p>
             Disable mod-default textures by prepending the filename with a dash (<code className="bg-zinc-700 px-1.5 py-0.5 rounded text-zinc-200">-</code>).
