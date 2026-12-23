@@ -84,7 +84,7 @@ const RESERVED_BASES: &[&str] = &["replacements", "dumps"];
 pub struct PackTarget {
     /// The pack's base name; the folder is `<base>--v<version>`.
     pub base: String,
-    /// A release tag of the pack repository, or a branch (`main`).
+    /// A release tag of the pack repository, a branch (`main`), or a commit.
     pub git_ref: String,
 }
 
@@ -123,11 +123,21 @@ pub fn default_base() -> String {
     slug(REPO_NAME).replace('.', "-")
 }
 
+/// Whether a ref is a commit id (7 to 40 hex digits) rather than a tag or a branch. A launcher
+/// may ask for the commit a game version's textures went in at, since a release tag can be cut
+/// before its textures are pushed.
+pub fn is_commit_ref(git_ref: &str) -> bool {
+    (7..=40).contains(&git_ref.len()) && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// The base for a release tag: the repository's base and the tag's version number with its
 /// dots as dashes (`v0.6.1-beta` and `v0.6.1-beta-alphafix` -> `madden09deluxe-0-6-1`), the name
-/// a PenguinScreen2 profile asks for. None for `main` and for a tag that is not a version number:
-/// which game version that pack is for cannot be read from its name.
+/// a PenguinScreen2 profile asks for. None for `main`, for a commit, and for a tag that is not a
+/// version number: which game version that pack is for cannot be read from its name.
 pub fn base_for_ref(git_ref: &str) -> Option<String> {
+    if is_commit_ref(git_ref) {
+        return None;
+    }
     let name = git_ref.strip_prefix('v').or_else(|| git_ref.strip_prefix('V')).unwrap_or(git_ref);
     let number = rule(r"^[0-9]+(?:\.[0-9]+)*").find(name)?.as_str();
     Some(format!("{}-{}", default_base(), number.replace('.', "-")))
@@ -155,17 +165,19 @@ pub fn validate_base(base: &str) -> Result<(), String> {
 
 /// The version part of the pack folder's name for a ref at a commit.
 pub fn pack_version(git_ref: &str, commit_sha: &str, commit_date: &str) -> String {
+    let commit = is_commit_ref(git_ref);
     let name = git_ref.strip_prefix('v').or_else(|| git_ref.strip_prefix('V')).unwrap_or(git_ref);
     let named = slug(name);
-    if named.starts_with(|c: char| c.is_ascii_digit()) {
+    if !commit && named.starts_with(|c: char| c.is_ascii_digit()) {
         return named;
     }
-    // A branch, or a tag that is not a version number: the commit's date and short id.
+    // A branch, a commit, or a tag that is not a version number: the commit's date and short id
+    // (a commit adds nothing after them: its id is already there).
     let date: String = commit_date.chars().filter(|c| c.is_ascii_digit()).take(8).collect();
     let date = if date.len() == 8 { date } else { "0".to_string() };
     let short: String = commit_sha.to_lowercase().chars().filter(|c| c.is_ascii_hexdigit()).take(7).collect();
     let mut version = format!("{}-{}", date, short);
-    let tail = slug(git_ref);
+    let tail = if commit { String::new() } else { slug(git_ref) };
     if !tail.is_empty() {
         version.push('-');
         version.push_str(&tail);
@@ -892,7 +904,7 @@ pub fn parse_launch_args(args: &[String]) -> Result<Option<LaunchRequest>, Strin
         return Err(format!("Unknown --target '{}' (the only one is penguinscreen2)", target));
     }
     let textures_dir = textures_dir.filter(|d| !d.is_empty()).ok_or("--target penguinscreen2 needs --textures-dir")?;
-    let git_ref = git_ref.filter(|r| !r.is_empty()).ok_or("--target penguinscreen2 needs --ref (a release tag or main)")?;
+    let git_ref = git_ref.filter(|r| !r.is_empty()).ok_or("--target penguinscreen2 needs --ref (a release tag, main, or a commit)")?;
     // No base given: the one the release's version number names (2026-12-12: the repository's
     // own name, `madden09deluxe`, made a folder no PenguinScreen2 profile asks for, so the pack
     // was never loaded).

@@ -1,7 +1,7 @@
 // The PenguinScreen2 install target (see src-tauri/src/commands/pack_target.rs).
 //
 // The PCSX2 target puts the pack's whole game folder at <textures>/<SLUS>. The
-// PenguinScreen2 target installs one release of the pack (a tag, or main) as ONE folder,
+// PenguinScreen2 target installs one release of the pack (a tag, main, or a commit) as ONE folder,
 // <textures>/<SLUS>/replacements/<base>--v<version>/, and keeps the pack's other files
 // (MODS, alternates, JSGME) in <textures>/<SLUS>/<base>/.
 
@@ -29,9 +29,11 @@ export interface PackInstallResult {
 /**
  * The base for a release, as base_for_ref in pack_target.rs reads it: the repository's base and
  * the tag's version number with its dots as dashes (v0.6.1-beta -> madden09deluxe-0-6-1), the name
- * a PenguinScreen2 profile asks for. null for main and for a tag that is not a version number.
+ * a PenguinScreen2 profile asks for. null for main, for a commit (7 to 40 hex digits, as
+ * is_commit_ref reads it) and for a tag that is not a version number.
  */
 export function baseForRef(ref: string, repoBase: string): string | null {
+  if (/^[0-9a-fA-F]{7,40}$/.test(ref)) return null;
   const m = ref.replace(/^[vV]/, "").match(/^[0-9]+(?:\.[0-9]+)*/);
   return m ? `${repoBase}-${m[0].replace(/\./g, "-")}` : null;
 }

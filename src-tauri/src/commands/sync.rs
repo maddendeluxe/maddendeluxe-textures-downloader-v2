@@ -46,7 +46,20 @@ struct CommitAuthor {
 /// GitHub compare response
 #[derive(Debug, Deserialize)]
 struct CompareResponse {
+    /// `ahead`, `identical`, `behind` or `diverged`: where head stands from base.
+    #[serde(default)]
+    status: Option<String>,
     files: Option<Vec<CompareFile>>,
+}
+
+/// Whether the compare API's file list is the change from the installed commit to the target: only
+/// when the target is that commit or newer (`identical`, `ahead`). For an older target (`behind`) or
+/// one on another line (`diverged`) GitHub lists the files changed since the two commits' merge base,
+/// which for an older target is empty, so an incremental sync would change nothing and still
+/// rename the pack folder for the target. A
+/// status GitHub does not give is treated the same way: a full sync compares every file.
+pub fn incremental_applies(status: Option<&str>) -> bool {
+    matches!(status, Some("ahead") | Some("identical"))
 }
 
 /// File entry in compare response
@@ -718,7 +731,7 @@ async fn fetch_changed_files(
     base_sha: &str,
     head_sha: &str,
     token: &Option<String>,
-) -> Result<(Vec<CompareFile>, bool), String> {
+) -> Result<(Vec<CompareFile>, bool, Option<String>), String> {
     let client = Client::new();
     let url = format!(
         "https://api.github.com/repos/{}/{}/compare/{}...{}",
@@ -749,7 +762,7 @@ async fn fetch_changed_files(
     let files = compare.files.unwrap_or_default();
     let is_truncated = files.len() >= GITHUB_COMPARE_FILE_LIMIT;
 
-    Ok((files, is_truncated))
+    Ok((files, is_truncated, compare.status))
 }
 
 /// Build a map of local files (relative_path -> sha)
@@ -1014,7 +1027,16 @@ async fn run_incremental_sync(
     }
 
     // Get changed files
-    let (changed_files, is_truncated) = fetch_changed_files(last_commit, &latest_sha, token).await?;
+    let (changed_files, is_truncated, status) = fetch_changed_files(last_commit, &latest_sha, token).await?;
+
+    // The target is older than the installed commit, or on another line: the list is not the change
+    // from one to the other, so every file is compared instead.
+    if !incremental_applies(status.as_deref()) {
+        return Err(format!(
+            "NOT_NEWER: the release asked for is not newer than the installed textures ({}), falling back to full sync",
+            status.as_deref().unwrap_or("no status")
+        ));
+    }
 
     // If the response is truncated (300+ files), fall back to full sync
     if is_truncated {
@@ -1550,6 +1572,15 @@ pub async fn run_sync(
                 });
                 run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, &window).await?
             }
+            Err(e) if e.contains("NOT_NEWER") => {
+                let _ = window.emit("sync-progress", SyncProgressPayload {
+                    stage: "fetching".to_string(),
+                    message: "The release asked for is not newer than the textures installed, so every file is compared (full sync)...".to_string(),
+                    current: None,
+                    total: None,
+                });
+                run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, &window).await?
+            }
             Err(e) if e.contains("TRUNCATED") => {
                 let _ = window.emit("sync-progress", SyncProgressPayload {
                     stage: "fetching".to_string(),
@@ -1938,6 +1969,19 @@ async fn finish_pack_sync(layout: &Layout, git_ref: &str, commit_sha: &str, toke
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_incremental_sync_runs_only_toward_a_newer_or_the_same_commit() {
+        // An older target is "behind": GitHub lists no files, so an incremental sync would change
+        // nothing while renaming the pack for the older release.
+        assert!(super::incremental_applies(Some("ahead")));
+        assert!(super::incremental_applies(Some("identical")));
+        assert!(!super::incremental_applies(Some("behind")), "an older target must compare every file");
+        assert!(!super::incremental_applies(Some("diverged")));
+        assert!(!super::incremental_applies(None), "no status from GitHub: compare every file");
+        let answer: super::CompareResponse = serde_json::from_str(r#"{"status":"behind","files":[]}"#).unwrap();
+        assert_eq!(answer.status.as_deref(), Some("behind"));
+    }
+
     #[test]
     fn the_request_limit_is_said_plainly_with_when_to_try_again() {
         let none = super::rate_limit_sentence(403, Some("0"), Some("1000600"), 1000000, false).unwrap();

@@ -85,10 +85,34 @@ fn main_and_a_tag_that_is_not_a_number_name_the_commit() {
 }
 
 #[test]
+fn a_commit_names_no_version_and_its_folder_is_date_and_short_id() {
+    let full = "89e741f0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    // 89e741f starts with digits: read as a tag it would be version "89e741f" and base madden09deluxe-89.
+    assert!(is_commit_ref("89e741f") && is_commit_ref(full) && is_commit_ref("D30A1D5"));
+    assert!(!is_commit_ref("main") && !is_commit_ref("v0.7-beta") && !is_commit_ref("abc123") && !is_commit_ref("0.7"));
+    assert_eq!(base_for_ref("89e741f"), None);
+    assert_eq!(base_for_ref(full), None);
+    assert_eq!(pack_version("89e741f", full, "2026-12-14T10:40:51Z"), "20261214-89e741f");
+    assert_eq!(pack_version("d30a1d5", "d30a1d5d7f8e80aebb531234cce516bfcbf58c2b", "2026-12-14T20:25:20Z"), "20261214-d30a1d5");
+    // Tags and branches are named as before.
+    assert_eq!(base_for_ref("v0.7-beta").as_deref(), Some("madden09deluxe-0-7"));
+    assert_eq!(pack_version("main", full, "2026-12-14T10:40:51Z"), "20261214-89e741f-main");
+    let request = parse_launch_args(&args(&[
+        "--target", "penguinscreen2", "--textures-dir", "/t", "--ref", "89e741f", "--pack-base", "madden09deluxe-0-7",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(request.pack.git_ref, "89e741f");
+    assert_eq!(request.pack.base, "madden09deluxe-0-7");
+    // A commit with no --pack-base: no base can be read from it, so the request is refused.
+    assert!(parse_launch_args(&args(&["--target", "penguinscreen2", "--textures-dir", "/t", "--ref", "89e741f"])).is_err());
+}
+
+#[test]
 fn every_folder_name_passes_the_emulator_rule() {
     let rule = Regex::new(EMULATOR_FOLDER_RULE).unwrap();
     let sha = "0a171c87a3c926986e335d232d46bd11938a7077";
-    for git_ref in ["v0.1-beta", "v0.6.1-beta", "v0.6.1-beta-alphafix", "main", "releases", "Feature/Big_Thing", "v1..2--x"] {
+    for git_ref in ["v0.1-beta", "v0.6.1-beta", "v0.6.1-beta-alphafix", "main", "releases", "Feature/Big_Thing", "v1..2--x", "89e741f", "d30a1d5d7f8e80aebb531234cce516bfcbf58c2b"] {
         let version = pack_version(git_ref, sha, "2026-10-02T10:00:00Z");
         let folder = pack_folder_name("madden09deluxe-0-6-1", &version).unwrap();
         assert!(rule.is_match(&folder), "{} -> {} breaks the emulator's folder rule", git_ref, folder);
