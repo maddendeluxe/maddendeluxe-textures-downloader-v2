@@ -322,6 +322,27 @@ fn a_lock_left_by_a_process_that_is_gone_is_taken_over() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn a_process_that_started_after_the_lock_did_not_write_it() {
+    // Windows reuses process numbers: a running process with the lock's number that started after
+    // the lock was written is another program, and the lock is stale.
+    let lock = lock_started_unix_ms("2026-12-23T16:24:53.520426500-06:00").unwrap();
+    assert_eq!(lock, 1_798_064_693_520);
+    assert!(started_after_lock(lock + 60_000, lock));
+    assert!(!started_after_lock(lock - 5_000, lock), "the holder itself started before its lock");
+    assert!(!started_after_lock(lock + 1_000, lock), "within the clocks' slack");
+    assert_eq!(lock_started_unix_ms("not a time"), None);
+    // 2026-12-23 22:24:53.520 UTC as a FILETIME.
+    assert_eq!(filetime_to_unix_ms(134_425_382_935_200_000), 1_798_064_693_520);
+    assert_eq!(filetime_to_unix_ms(116_444_736_000_000_000), 0, "1970 in FILETIME steps");
+}
+
+#[test]
+fn the_lock_s_own_holder_and_a_live_one_are_never_gone() {
+    assert!(!holder_is_gone(std::process::id(), None));
+    assert!(!holder_is_gone(std::process::id(), Some("2026-12-23T16:24:53-06:00")));
+}
+
 // --- the launcher's command line ----------------------------------------------------
 
 fn args(list: &[&str]) -> Vec<String> {

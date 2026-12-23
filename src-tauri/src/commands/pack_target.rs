@@ -33,7 +33,7 @@
 //! applying mods, for example): whoever creates it first (create-new, so only one can) holds
 //! it, writes `{"holder": "<name>", "pid": <pid>}` into it, and removes it when done. The
 //! downloader never starts while someone else holds it. A lock whose holder process is gone
-//! (checked on Linux) is taken over.
+//! (checked on Linux and Windows) is taken over.
 
 use crate::config::{REPO_NAME, SLUS_FOLDER};
 use chrono::Local;
@@ -794,15 +794,76 @@ impl Drop for PackLock {
 struct LockHolder {
     holder: Option<String>,
     pid: Option<u32>,
+    #[serde(default)]
+    started: Option<String>,
 }
 
-/// Whether the process that wrote this lock is known to be gone.
-fn holder_is_gone(pid: u32) -> bool {
-    if cfg!(target_os = "linux") {
-        pid != std::process::id() && !Path::new("/proc").join(pid.to_string()).exists()
-    } else {
+/// Whether the process that wrote this lock is known to be gone. Linux: no process has its
+/// number. Windows: no process has its number, or the one that has it has exited, or (Windows
+/// reuses numbers quickly) it started after the lock was written, so it cannot have written it.
+/// Anywhere else, and whenever the answer is not known, the holder counts as running.
+fn holder_is_gone(pid: u32, started: Option<&str>) -> bool {
+    if pid == std::process::id() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = started;
+        return !Path::new("/proc").join(pid.to_string()).exists();
+    }
+    #[cfg(windows)]
+    {
+        return windows_holder_is_gone(pid, started);
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = started;
         false
     }
+}
+
+#[cfg(windows)]
+fn windows_holder_is_gone(pid: u32, started: Option<&str>) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => h,
+        // No process has this number; any other refusal (access denied) means one does.
+        Err(e) => return e.code() == ERROR_INVALID_PARAMETER.to_hresult(),
+    };
+    let mut code = 0u32;
+    let running = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok() && code == STILL_ACTIVE.0 as u32;
+    let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let times = unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }.is_ok();
+    let _ = unsafe { CloseHandle(handle) };
+    if !running {
+        return true;
+    }
+    let ticks = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+    match (times, started.and_then(lock_started_unix_ms)) {
+        (true, Some(lock_ms)) => started_after_lock(filetime_to_unix_ms(ticks), lock_ms),
+        _ => false,
+    }
+}
+
+/// The lock's `started` (RFC 3339) in milliseconds since 1970.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn lock_started_unix_ms(started: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(started.trim()).ok().map(|t| t.timestamp_millis())
+}
+
+/// A Windows FILETIME (100 ns steps since 1601) in milliseconds since 1970.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn filetime_to_unix_ms(ticks: u64) -> i64 {
+    (ticks / 10_000) as i64 - 11_644_473_600_000
+}
+
+/// Whether a process created at `created_ms` started after a lock written at `lock_ms`. The
+/// holder writes its lock after it starts, so such a process did not write it. Two seconds of
+/// slack cover the clocks' coarseness.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn started_after_lock(created_ms: i64, lock_ms: i64) -> bool {
+    created_ms > lock_ms + 2_000
 }
 
 pub fn acquire_lock(slus: &Path, base: &str, purpose: &str) -> Result<PackLock, String> {
@@ -826,8 +887,8 @@ pub fn acquire_lock(slus: &Path, base: &str, purpose: &str) -> Result<PackLock, 
                 let text = fs::read_to_string(&path).unwrap_or_default();
                 let holder: Option<LockHolder> = serde_json::from_str(&text).ok();
                 let name = holder.as_ref().and_then(|h| h.holder.clone()).unwrap_or_else(|| "another program".to_string());
-                match holder.and_then(|h| h.pid) {
-                    Some(pid) if holder_is_gone(pid) => {
+                match holder.as_ref().and_then(|h| h.pid.map(|pid| (pid, h.started.clone()))) {
+                    Some((pid, started)) if holder_is_gone(pid, started.as_deref()) => {
                         let _ = fs::remove_file(&path);
                         continue;
                     }

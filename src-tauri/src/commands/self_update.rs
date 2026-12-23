@@ -580,6 +580,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn its_archive_and_folder_are_named_for_this_system_and_game() {
+        let name = asset_name().expect("Linux and Windows have releases");
+        let system = if cfg!(windows) { "windows" } else { "linux" };
+        assert_eq!(name, format!("{system}-{}.texturedownloader.zip", crate::config::GAME_ID));
+        let f = folder().expect("a local data folder");
+        assert!(f.ends_with(std::path::Path::new(crate::config::IDENTIFIER).join("self-update")), "{}", f.display());
+        assert_eq!(f.parent().unwrap().parent().unwrap(), dirs::data_local_dir().unwrap());
+    }
+
+    #[test]
     fn a_copy_taken_earlier_still_looks_for_the_next_release() {
         // Only the off switches stop the step. Being a copy the hop started does not: a v2.0.8 taken
         // earlier must still find v2.0.9 (if the copy the hop started skipped the step, no copy would

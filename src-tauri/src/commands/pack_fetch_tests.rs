@@ -297,6 +297,15 @@ fn a_link_a_submodule_or_an_unsafe_name_is_left_to_git() {
     // Two names that are one file where letter case does not count.
     let twice = vec![entry("replacements/A.png", "100644", "blob"), entry("replacements/a.png", "100644", "blob")];
     assert!(matches!(check_listing(twice), Err(FetchError::UseGit(_))));
+    // Names Windows cannot hold are left to git there and written as they are elsewhere.
+    for name in ["a?b.png", "a|b.png", "trailing.", "trailing "] {
+        let listed = check_listing(vec![entry(name, "100644", "blob")]);
+        if cfg!(windows) {
+            assert!(matches!(listed, Err(FetchError::UseGit(_))), "{:?} on Windows", name);
+        } else {
+            assert!(listed.is_ok(), "{:?} on this system", name);
+        }
+    }
     // A size the listing does not give, an id that is not one, an empty folder.
     let mut unsized_file = entry("a.png", "100644", "blob");
     unsized_file.size = None;
@@ -304,6 +313,13 @@ fn a_link_a_submodule_or_an_unsafe_name_is_left_to_git() {
     let mut bad_id = entry("a.png", "100644", "blob");
     bad_id.sha = "zz".to_string();
     assert!(matches!(check_listing(vec![bad_id]), Err(FetchError::UseGit(_))));
+    // Each half of the id rule alone: forty characters that are not hex, and hex that is short.
+    let mut not_hex = entry("a.png", "100644", "blob");
+    not_hex.sha = "z".repeat(40);
+    assert!(matches!(check_listing(vec![not_hex]), Err(FetchError::UseGit(_))), "forty non-hex characters");
+    let mut short = entry("a.png", "100644", "blob");
+    short.sha = "abc123".to_string();
+    assert!(matches!(check_listing(vec![short]), Err(FetchError::UseGit(_))), "a short hex id");
     assert!(matches!(check_listing(Vec::new()), Err(FetchError::UseGit(_))));
 }
 
@@ -434,7 +450,17 @@ fn a_second_run_asks_only_for_what_is_missing_or_damaged() {
             _ => None,
         })
         .collect();
-    let fresh_total = {
+    let bytes: Vec<(u64, u64)> = steps
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| match s {
+            Step::Downloading { done_bytes, total_bytes, .. } => Some((*done_bytes, *total_bytes)),
+            _ => None,
+        })
+        .collect();
+
+    let (fresh_total, fresh_bytes) = {
         let fresh = serve(pack(), honest());
         let fresh_slus = scratch("resume-fresh").join("SLUS");
         let fresh_steps = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -442,11 +468,14 @@ fn a_second_run_asks_only_for_what_is_missing_or_damaged() {
         let fresh_record: ProgressFn = Arc::new(move |s| fresh_seen.lock().unwrap().push(s));
         run(download_pack(&fresh.source(), "main", &fresh_slus, BASE, &plenty, fresh_record)).unwrap();
         let total = fresh_steps.lock().unwrap().iter().find_map(|s| match s {
-            Step::Downloading { total_files, done_files: 0, .. } => Some(*total_files),
+            Step::Downloading { total_files, total_bytes, done_files: 0, .. } => Some((*total_files, *total_bytes)),
             _ => None,
         });
         total.unwrap()
     };
+    assert!(bytes[0].0 > 0, "the bytes also start from what was kept: {bytes:?}");
+    assert_eq!(bytes[0].1, fresh_bytes, "the byte total is a fresh download's");
+    assert_eq!(*bytes.last().unwrap(), (fresh_bytes, fresh_bytes), "and the bytes end at it");
     let (first_done, first_total) = counts[0];
     assert!(first_done > 0, "the second run starts from what the first one kept, not from 0: {counts:?}");
     assert_eq!(first_total, fresh_total, "and counts to the same total a fresh download has");
@@ -474,7 +503,26 @@ fn too_little_room_is_refused_before_any_file_is_asked_for() {
     let staging = Path::new("/x");
     assert!(check_room(staging, 0, Ok(ROOM_MARGIN)).is_ok());
     assert!(check_room(staging, 1, Ok(ROOM_MARGIN)).is_err());
+    // The margin itself: 256 MiB beyond the pack.
+    assert!(check_room(staging, 1000, Ok(1000 + 256 * 1024 * 1024)).is_ok());
+    assert!(check_room(staging, 1000, Ok(1000 + 256 * 1024 * 1024 - 1)).is_err());
     assert!(check_room(staging, u64::MAX, Err(std::io::Error::new(std::io::ErrorKind::Other, "unknown"))).is_ok());
+}
+
+#[test]
+fn the_plan_counts_the_bytes_still_to_write() {
+    let dir = scratch("plan-bytes").join("files");
+    let f = |path: &str, bytes: &[u8]| PackFile { path: path.to_string(), size: bytes.len() as u64, sha: git_blob_id(bytes), exec: false };
+    let files = vec![f("a.png", b"aaaa"), f("b.png", b"bbbbbbbb"), f("c.png", b"aaaa"), f("d.png", b"dd")];
+    // Nothing staged: every file is written (c.png as a copy of a.png's content).
+    let p = plan(&files, &dir).unwrap();
+    assert_eq!(p.to_write, 4 + 8 + 4 + 2);
+    assert_eq!(p.fetch.len(), 3);
+    assert_eq!(p.copies.len(), 1);
+    // b.png staged and whole: only the rest is written.
+    fs::write(dir.join("b.png"), b"bbbbbbbb").unwrap();
+    let p = plan(&files, &dir).unwrap();
+    assert_eq!(p.to_write, 4 + 4 + 2);
 }
 
 // --- the same install as git's ----------------------------------------------------------

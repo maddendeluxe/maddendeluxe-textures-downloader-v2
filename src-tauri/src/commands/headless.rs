@@ -176,6 +176,19 @@ mod tests {
     }
 
     #[test]
+    fn a_run_whose_request_cannot_be_read_ends_with_2() {
+        assert_eq!(run(Job::Sync, &a(&["x", "--headless", "sync"])), 2);
+        assert_eq!(run(Job::Install, &a(&["x", "--headless", "install", "--target", "penguinscreen2"])), 2);
+    }
+
+    #[test]
+    fn the_saved_state_is_in_the_window_s_own_file() {
+        let p = state_path().expect("a data folder");
+        assert!(p.ends_with(std::path::Path::new(crate::config::IDENTIFIER).join("state.json")), "{}", p.display());
+        assert_eq!(p.parent().unwrap().parent().unwrap(), dirs::data_dir().unwrap());
+    }
+
+    #[test]
     fn the_request_is_read_around_the_headless_words() {
         let r = request_in(&a(&[
             "x", "--headless", "sync", "--target", "penguinscreen2", "--textures-dir", "/t", "--ref", "0a171c8", "--pack-base", "madden09deluxe-0-6-1",
