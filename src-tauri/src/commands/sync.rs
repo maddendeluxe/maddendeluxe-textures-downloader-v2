@@ -6,7 +6,8 @@ use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use tauri::{Emitter, Window};
+use tauri::Window;
+use super::report::Reporter;
 
 /// GitHub tree entry from API response
 #[derive(Debug, Deserialize, Clone)]
@@ -691,7 +692,7 @@ async fn pack_ownership(
     latest_commit: &str,
     last_sync_commit: Option<&str>,
     token: &Option<String>,
-    window: &Window,
+    window: &Reporter,
 ) -> PackOwnership {
     let previous_files = match last_sync_commit {
         Some(last) if last != latest_commit => {
@@ -995,7 +996,7 @@ async fn run_incremental_sync(
     git_ref: &str,
     last_commit: &str,
     token: &Option<String>,
-    window: &Window,
+    window: &Reporter,
 ) -> Result<SyncResult, String> {
     let client = Client::new();
 
@@ -1169,7 +1170,7 @@ async fn run_full_sync(
     git_ref: &str,
     last_sync_commit: Option<&str>,
     token: &Option<String>,
-    window: &Window,
+    window: &Reporter,
 ) -> Result<SyncResult, String> {
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
@@ -1350,6 +1351,7 @@ pub async fn run_verification_scan(
     pack: Option<PackTarget>,
     window: Window,
 ) -> Result<VerificationResult, String> {
+    let window = Reporter::from(window);
     let (layout, git_ref, last_sync_commit) = resolve_target(&textures_dir, pack.as_ref(), last_sync_commit)?;
     let git_ref = git_ref.as_str();
 
@@ -1467,6 +1469,7 @@ pub async fn apply_verification_fixes(
     pack: Option<PackTarget>,
     window: Window,
 ) -> Result<(u32, u32), String> {
+    let window = Reporter::from(window);
     let (layout, git_ref, _) = resolve_target(&textures_dir, pack.as_ref(), None)?;
     let git_ref = git_ref.as_str();
     let _lock = lock_for(&layout, "verification fixes")?;
@@ -1554,14 +1557,27 @@ pub async fn run_sync(
     pack: Option<PackTarget>,
     window: Window,
 ) -> Result<SyncResult, String> {
+    sync_pack(textures_dir, last_sync_commit, github_token, full_sync, pack, &Reporter::from(window)).await
+}
+
+/// The sync the window's Run Sync runs, reporting to `window` (the window, or standard output for
+/// a headless run).
+pub async fn sync_pack(
+    textures_dir: String,
+    last_sync_commit: Option<String>,
+    github_token: Option<String>,
+    full_sync: bool,
+    pack: Option<PackTarget>,
+    window: &Reporter,
+) -> Result<SyncResult, String> {
     let (layout, git_ref, last_sync_commit) = resolve_target(&textures_dir, pack.as_ref(), last_sync_commit)?;
     let git_ref = git_ref.as_str();
     let _lock = lock_for(&layout, "sync")?;
     let mut result = if full_sync || last_sync_commit.is_none() {
-        run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, &window).await?
+        run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, window).await?
     } else {
         // Try incremental sync, fall back to full sync if it fails (e.g., commit not found or too many changes)
-        match run_incremental_sync(&layout, git_ref, last_sync_commit.as_ref().unwrap(), &github_token, &window).await {
+        match run_incremental_sync(&layout, git_ref, last_sync_commit.as_ref().unwrap(), &github_token, window).await {
             Ok(r) => r,
             Err(e) if e.contains("404") || e.contains("Not Found") => {
                 let _ = window.emit("sync-progress", SyncProgressPayload {
@@ -1570,7 +1586,7 @@ pub async fn run_sync(
                     current: None,
                     total: None,
                 });
-                run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, &window).await?
+                run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, window).await?
             }
             Err(e) if e.contains("NOT_NEWER") => {
                 let _ = window.emit("sync-progress", SyncProgressPayload {
@@ -1579,7 +1595,7 @@ pub async fn run_sync(
                     current: None,
                     total: None,
                 });
-                run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, &window).await?
+                run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, window).await?
             }
             Err(e) if e.contains("TRUNCATED") => {
                 let _ = window.emit("sync-progress", SyncProgressPayload {
@@ -1588,7 +1604,7 @@ pub async fn run_sync(
                     current: None,
                     total: None,
                 });
-                run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, &window).await?
+                run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, window).await?
             }
             Err(e) => return Err(e),
         }
@@ -1656,6 +1672,16 @@ pub async fn run_quick_count_check(
     pack: Option<PackTarget>,
     window: Window,
 ) -> Result<QuickCheckResult, String> {
+    quick_count_check(textures_dir, github_token, pack, &Reporter::from(window)).await
+}
+
+/// The file-count check after a sync, reporting to `window`.
+pub async fn quick_count_check(
+    textures_dir: String,
+    github_token: Option<String>,
+    pack: Option<PackTarget>,
+    window: &Reporter,
+) -> Result<QuickCheckResult, String> {
     let (layout, git_ref, _) = resolve_target(&textures_dir, pack.as_ref(), None)?;
     let git_ref = git_ref.as_str();
 
@@ -1705,6 +1731,7 @@ pub async fn analyze_full_sync(
     pack: Option<PackTarget>,
     window: Window,
 ) -> Result<SyncAnalysis, String> {
+    let window = Reporter::from(window);
     let (layout, git_ref, last_sync_commit) = resolve_target(&textures_dir, pack.as_ref(), last_sync_commit)?;
     let git_ref = git_ref.as_str();
 
@@ -1837,6 +1864,7 @@ pub async fn execute_analyzed_sync(
     pack: Option<PackTarget>,
     window: Window,
 ) -> Result<SyncResult, String> {
+    let window = Reporter::from(window);
     let (layout, git_ref, _) = resolve_target(&textures_dir, pack.as_ref(), None)?;
     let git_ref = git_ref.as_str();
     let _lock = lock_for(&layout, "sync")?;

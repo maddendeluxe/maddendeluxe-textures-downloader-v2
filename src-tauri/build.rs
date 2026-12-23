@@ -10,6 +10,7 @@ use std::{env, fs, path::PathBuf};
 /// Fields of game.json that become `pub const` in `crate::config`.
 const FIELDS: &[(&str, &str)] = &[
     ("APP_TITLE", "title"),
+    ("IDENTIFIER", "identifier"),
     ("REPO_OWNER", "repoOwner"),
     ("REPO_NAME", "repoName"),
     ("REPO_URL", "repoUrl"),

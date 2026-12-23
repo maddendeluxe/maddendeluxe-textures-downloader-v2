@@ -559,16 +559,19 @@ async fn fetch_one(client: Client, source: Source, commit: String, staging: Path
 }
 
 /// Download every planned file, [`PARALLEL`] at a time. The first failure stops the rest.
+/// `kept` (files, bytes): what an earlier, stopped download already staged. The counts include
+/// it, so a download that continues goes on from where it stopped instead of from nothing.
 async fn fetch_planned(
     client: &Client,
     source: &Source,
     commit: &str,
     staging: &Path,
     plan: &Plan,
+    kept: (usize, u64),
     progress: &ProgressFn,
 ) -> Result<(), FetchError> {
-    let total_files = plan.fetch.len();
-    let total_bytes: u64 = plan.fetch.iter().map(|f| f.size).sum();
+    let total_files = kept.0 + plan.fetch.len();
+    let total_bytes: u64 = kept.1 + plan.fetch.iter().map(|f| f.size).sum::<u64>();
     let limit = Arc::new(tokio::sync::Semaphore::new(PARALLEL));
     let mut running = tokio::task::JoinSet::new();
     for file in plan.fetch.iter().cloned() {
@@ -578,7 +581,7 @@ async fn fetch_planned(
             fetch_one(client, source, commit, staging, file).await
         });
     }
-    let (mut done_files, mut done_bytes) = (0usize, 0u64);
+    let (mut done_files, mut done_bytes) = kept;
     progress(Step::Downloading { done_files, total_files, done_bytes, total_bytes });
     while let Some(finished) = running.join_next().await {
         let file = match finished {
@@ -645,7 +648,15 @@ pub async fn download_pack(
         .map_err(|e| disk(&files_dir, e))?;
     check_room(&staging, plan.to_write, free(&staging))?;
 
-    fetch_planned(&client, source, &listing.commit, &staging, &plan, &progress).await?;
+    // What is staged already: every listed file the plan neither fetches nor copies.
+    let all_bytes: u64 = listing.files.iter().map(|f| f.size).sum();
+    let fetch_bytes: u64 = plan.fetch.iter().map(|f| f.size).sum();
+    let copy_bytes: u64 = plan.copies.iter().map(|(_, f)| f.size).sum();
+    let kept = (
+        listing.files.len().saturating_sub(plan.fetch.len() + plan.copies.len()),
+        all_bytes.saturating_sub(fetch_bytes + copy_bytes),
+    );
+    fetch_planned(&client, source, &listing.commit, &staging, &plan, kept, &progress).await?;
 
     if !plan.copies.is_empty() {
         progress(Step::Copying { files: plan.copies.len() });

@@ -420,7 +420,37 @@ fn a_second_run_asks_only_for_what_is_missing_or_damaged() {
     fs::write(files_dir.join("stray.txt"), b"not the pack's").unwrap();
 
     broken.store(false, Ordering::SeqCst);
-    let staged = download(&fake, &slus).unwrap();
+    // The second run's counts go on from what was kept, to the same total a fresh run has.
+    let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = steps.clone();
+    let record: ProgressFn = Arc::new(move |s| seen.lock().unwrap().push(s));
+    let staged = run(download_pack(&fake.source(), "main", &slus, BASE, &plenty, record)).unwrap();
+    let counts: Vec<(usize, usize)> = steps
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| match s {
+            Step::Downloading { done_files, total_files, .. } => Some((*done_files, *total_files)),
+            _ => None,
+        })
+        .collect();
+    let fresh_total = {
+        let fresh = serve(pack(), honest());
+        let fresh_slus = scratch("resume-fresh").join("SLUS");
+        let fresh_steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fresh_seen = fresh_steps.clone();
+        let fresh_record: ProgressFn = Arc::new(move |s| fresh_seen.lock().unwrap().push(s));
+        run(download_pack(&fresh.source(), "main", &fresh_slus, BASE, &plenty, fresh_record)).unwrap();
+        let total = fresh_steps.lock().unwrap().iter().find_map(|s| match s {
+            Step::Downloading { total_files, done_files: 0, .. } => Some(*total_files),
+            _ => None,
+        });
+        total.unwrap()
+    };
+    let (first_done, first_total) = counts[0];
+    assert!(first_done > 0, "the second run starts from what the first one kept, not from 0: {counts:?}");
+    assert_eq!(first_total, fresh_total, "and counts to the same total a fresh download has");
+    assert_eq!(counts.last().unwrap().0, first_total, "it ends at the total");
     for (path, bytes) in pack() {
         assert_eq!(fs::read(under(&staged.checkout, &path)).unwrap(), bytes, "{}", path);
     }

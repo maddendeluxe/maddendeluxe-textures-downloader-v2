@@ -17,6 +17,7 @@ interface AppState {
   github_token: string | null;
   sync_disclaimer_acknowledged: boolean;
   pack_target: PackTarget | null;
+  self_update_disabled?: boolean;
 }
 
 interface InstallerData {
@@ -50,6 +51,10 @@ function App() {
 
   // App version and installer data
   const [appVersion, setAppVersion] = useState<string | null>(null);
+  // "Keep this downloader up to date by itself": a run a launcher starts with no window takes a
+  // newer release of this downloader, checked against GitHub's sha256 (self_update.rs). On unless
+  // the player turns it off here.
+  const [selfUpdateOn, setSelfUpdateOn] = useState(true);
   const [installerData, setInstallerData] = useState<InstallerData | null>(null);
   const [installerDataError, setInstallerDataError] = useState<string | null>(null);
   const [isAppOutdated, setIsAppOutdated] = useState(false);
@@ -69,6 +74,7 @@ function App() {
         setGithubToken(state.github_token);
         setSyncDisclaimerAcknowledged(state.sync_disclaimer_acknowledged || false);
         setPackTarget(state.pack_target || null);
+        setSelfUpdateOn(!state.self_update_disabled);
 
         // A launcher that started this app names the folder, the pack and its release;
         // that replaces the saved choice and the player is not asked for them.
@@ -426,7 +432,24 @@ function App() {
       {/* Footer with version */}
       {appVersion && (
         <footer className="text-center text-xs text-zinc-600 mt-4 pb-2">
-          v{appVersion}
+          <div>v{appVersion}</div>
+          <label className="inline-flex items-center gap-2 mt-2 text-zinc-500 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={selfUpdateOn}
+              onChange={async (e) => {
+                const enabled = e.target.checked;
+                setSelfUpdateOn(enabled);
+                try {
+                  await invoke("set_self_update", { enabled });
+                } catch (err) {
+                  setSelfUpdateOn(!enabled);
+                  console.error("Failed to save the update setting:", err);
+                }
+              }}
+            />
+            Keep this downloader up to date by itself (when a launcher runs it in the background)
+          </label>
         </footer>
       )}
     </div>

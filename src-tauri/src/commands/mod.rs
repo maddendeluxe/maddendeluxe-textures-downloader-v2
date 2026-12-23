@@ -1,10 +1,13 @@
 pub mod app_info;
 pub mod debug_log;
 pub mod filesystem;
+pub mod headless;
 pub mod install;
 pub mod open_external;
 pub mod pack_fetch;
 pub mod pack_target;
+pub mod report;
+pub mod self_update;
 pub mod state;
 pub mod sync;
 

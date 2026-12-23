@@ -39,6 +39,7 @@ Releases: [maddendeluxe-textures-downloader-v2](https://github.com/maddendeluxe/
 - [Using the App](#usage)
   - [First Time Setup](#usage--setup)
   - [Updating and Syncing](#usage--sync)
+  - [Running for a Launcher, and Updating Itself](#usage--headless)
 - [Uninstalling](#uninstalling)
 - [Building the Linux Bundles Yourself](#linux-build)
 - [License](#license)
@@ -260,6 +261,23 @@ wait for the time it names, or add a token, which lifts the limit. Here's how to
 6. Paste the token into the app's GitHub API Token field and click Save.
 
 <img src="assets/screenshot-apikey.jpg" alt="Screenshot of github api screen." width="400">
+
+### Running for a Launcher, and Updating Itself <a name="usage--headless"></a>
+
+A launcher can run the downloader with no window: `--headless install` or `--headless sync`, together with the PenguinScreen2 request (`--target penguinscreen2 --textures-dir DIR --ref RELEASE --pack-base NAME`). It prints its progress as one JSON line per message and ends with a `headless-result` line that says whether it worked; the exit code is 0 when it did.
+
+#### Updating itself
+
+In a headless run, the downloader first checks for a newer release of itself:
+
+- **Where it comes from:** this repository's newest release on GitHub. Only the archive for your system and game is taken (`linux-<game>.texturedownloader.zip` or `windows-<game>.texturedownloader.zip`), and only from this repository's release downloads.
+- **What is checked:** the release must be newer than the copy you have. The archive's sha256 must match the sha256 GitHub publishes for it; a release without one is not taken. The archive is unpacked only if every name in it is a plain path inside its folder, with no links. The new copy's sha256 (on Windows, its whole folder's) is recorded and checked again before every use. There is no signature check beyond GitHub's sha256.
+- **If a check fails:** nothing is kept, the progress says why, and the run goes on with the copy you have.
+- **If your system will not start the new copy** (for example Windows Smart App Control, which can block an unsigned program it does not know yet): the run goes on with the copy you have, and that release is not tried again. A newer release is.
+- **Where the copies live:** in the downloader's own data folder, under `self-update` (Linux: `~/.local/share/<app id>/self-update`; Windows: `%LOCALAPPDATA%\<app id>\self-update`). The copy you installed is never changed or moved.
+- **Which copy runs:** a headless run uses the newest checked copy. When you open the downloader with its window, it runs the copy you installed.
+- **Turning it off:** untick *Keep this downloader up to date by itself* at the bottom of the window, or add `--no-self-update` to the command line. Either way no newer release is taken and no newer copy is used.
+- **Going back:** delete the `self-update` folder. The copy you installed is used again.
 
 ---
 

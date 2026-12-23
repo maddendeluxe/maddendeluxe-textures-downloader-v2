@@ -12,7 +12,8 @@ use std::process::Command;
 use std::fs;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{Emitter, Manager, Window};
+use tauri::{Manager, Window};
+use super::report::Reporter;
 
 // Track running process PIDs so we can kill them on app exit
 static RUNNING_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -189,7 +190,7 @@ fn detect_git_stage(line: &str) -> (Option<&'static str>, Option<u32>) {
 /// Returns the last few lines of output for error reporting
 fn read_output_with_progress<R: IoRead>(
     reader: R,
-    window: &Window,
+    window: &Reporter,
     default_stage: &str,
     detect_stages: bool,
     recent_lines: Option<Arc<Mutex<Vec<String>>>>
@@ -290,7 +291,7 @@ fn run_git_with_pty(
     git_path: &str,
     args: &[&str],
     working_dir: &PathBuf,
-    window: &Window,
+    window: &Reporter,
     default_stage: &str,
     detect_stages: bool,
 ) -> Result<(bool, String), String> {
@@ -370,7 +371,7 @@ fn run_git_with_pty(
     git_path: &str,
     args: &[&str],
     working_dir: &PathBuf,
-    window: &Window,
+    window: &Reporter,
     default_stage: &str,
     detect_stages: bool,
 ) -> Result<(bool, String), String> {
@@ -498,7 +499,7 @@ fn run_git_with_pty(
     git_path: &str,
     args: &[&str],
     working_dir: &PathBuf,
-    window: &Window,
+    window: &Reporter,
     default_stage: &str,
     detect_stages: bool,
 ) -> Result<(bool, String), String> {
@@ -681,7 +682,7 @@ fn sparse_download(
     git_path: &str,
     temp_path: &PathBuf,
     clone_options: &[&str],
-    window: &Window,
+    window: &Reporter,
 ) -> Result<PathBuf, String> {
     // Emit initial progress
     let _ = window.emit(
@@ -781,6 +782,7 @@ fn sparse_download(
 /// Run the git sparse checkout installation
 #[tauri::command]
 pub async fn start_installation(textures_dir: String, window: Window) -> Result<(), String> {
+    let window = Reporter::from(window);
     let git_path = get_git_path()?;
     let textures_path = PathBuf::from(&textures_dir);
     let temp_path = textures_path.join(TEMP_DIR_NAME);
@@ -870,6 +872,13 @@ pub struct PackInstallResult {
 /// contents, and `<dir>/<SLUS>/<base>/` everything else it ships. See pack_target.rs.
 #[tauri::command]
 pub async fn start_pack_installation(textures_dir: String, pack: PackTarget, window: Window) -> Result<PackInstallResult, String> {
+    let token = super::state::load_state(window.app_handle().clone()).ok().and_then(|state| state.github_token);
+    install_pack(textures_dir, pack, token, &Reporter::from(window)).await
+}
+
+/// The PenguinScreen2 install the window's Install runs, reporting to `window` (the window, or
+/// standard output for a headless run). `token`: the player's GitHub token, if one is saved.
+pub async fn install_pack(textures_dir: String, pack: PackTarget, token: Option<String>, window: &Reporter) -> Result<PackInstallResult, String> {
     validate_base(&pack.base)?;
     let git_ref = pack.git_ref.trim();
     if git_ref.is_empty() || git_ref.starts_with('-') || git_ref.contains(char::is_whitespace) {
@@ -896,13 +905,13 @@ pub async fn start_pack_installation(textures_dir: String, pack: PackTarget, win
     // not possible, as before.
     let with_git = std::env::var(TRANSPORT_ENV).map(|v| v.eq_ignore_ascii_case("git")).unwrap_or(false);
     if !with_git {
-        match download_by_files(&slus, &pack.base, git_ref, &window).await {
+        match download_by_files(&slus, &pack.base, git_ref, token, window).await {
             Ok(staged) => {
-                let placed = place_download(&staged.checkout, &slus, &pack, git_ref, &staged.commit, &staged.commit_date, &window);
+                let placed = place_download(&staged.checkout, &slus, &pack, git_ref, &staged.commit, &staged.commit_date, window);
                 if placed.is_ok() {
                     let _ = fs::remove_dir_all(&staged.staging);
                 }
-                return placed.map(|result| announce(result, &window));
+                return placed.map(|result| announce(result, window));
             }
             Err(FetchError::Failed(e)) => return Err(e),
             Err(FetchError::UseGit(why)) => {
@@ -928,7 +937,7 @@ pub async fn start_pack_installation(textures_dir: String, pack: PackTarget, win
 
     let git_path = get_git_path()?;
     let temp_path = textures_path.join(TEMP_DIR_NAME);
-    let source_path = sparse_download(&git_path, &temp_path, &["--branch", git_ref], &window)?;
+    let source_path = sparse_download(&git_path, &temp_path, &["--branch", git_ref], window)?;
 
     let commit_line = match git_capture(&git_path, &["log", "-1", "--format=%H %cI"], &temp_path) {
         Ok(line) => line,
@@ -938,12 +947,12 @@ pub async fn start_pack_installation(textures_dir: String, pack: PackTarget, win
         }
     };
     let (commit_sha, commit_date) = commit_line.split_once(' ').unwrap_or((commit_line.as_str(), ""));
-    let placed = place_download(&source_path, &slus, &pack, git_ref, commit_sha, commit_date, &window);
+    let placed = place_download(&source_path, &slus, &pack, git_ref, commit_sha, commit_date, window);
     let _ = fs::remove_dir_all(&temp_path);
     let result = placed?;
     // What a file-by-file download that did not finish left for this pack.
     super::pack_fetch::remove_staging(&slus, &pack.base);
-    Ok(announce(result, &window))
+    Ok(announce(result, window))
 }
 
 /// Set to `git` to install with git even where the file-by-file download would do.
@@ -951,8 +960,7 @@ const TRANSPORT_ENV: &str = "TEXTURES_DOWNLOADER_INSTALL";
 
 /// Download the pack file by file into its staging folder, reporting to the window. One
 /// message for each percent, not for each file: the window keeps every message.
-async fn download_by_files(slus: &Path, base: &str, git_ref: &str, window: &Window) -> Result<Staged, FetchError> {
-    let token = super::state::load_state(window.app_handle().clone()).ok().and_then(|state| state.github_token);
+async fn download_by_files(slus: &Path, base: &str, git_ref: &str, token: Option<String>, window: &Reporter) -> Result<Staged, FetchError> {
     let shown = window.clone();
     let last_percent = AtomicU32::new(u32::MAX);
     let progress: ProgressFn = Arc::new(move |step| {
@@ -994,7 +1002,7 @@ fn place_download(
     git_ref: &str,
     commit_sha: &str,
     commit_date: &str,
-    window: &Window,
+    window: &Reporter,
 ) -> Result<PackInstallResult, String> {
     let version = pack_version(git_ref, commit_sha, commit_date);
     let folder = pack_folder_name(&pack.base, &version)?;
@@ -1024,7 +1032,7 @@ fn place_download(
     })
 }
 
-fn announce(result: PackInstallResult, window: &Window) -> PackInstallResult {
+fn announce(result: PackInstallResult, window: &Reporter) -> PackInstallResult {
     let _ = window.emit(
         "install-progress",
         ProgressPayload {
