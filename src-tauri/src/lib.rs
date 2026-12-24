@@ -10,7 +10,7 @@ use commands::{
     // State management
     load_state, save_state, set_textures_path, mark_setup_complete,
     update_last_sync_commit, set_initial_setup_done, set_github_token,
-    set_sync_disclaimer_acknowledged,
+    set_sync_disclaimer_acknowledged, set_self_update,
     // Sync
     get_latest_commit, run_sync, check_sync_status,
     run_verification_scan, apply_verification_fixes, run_quick_count_check,
@@ -22,6 +22,10 @@ use commands::{
     // Debug log (~/textures-downloader-debug.log)
     frontend_log, get_debug_log_path,
 };
+
+/// Said by `--help`, so a launcher can tell a build whose Sync runs without a GitHub token from an
+/// older one (whose window refused Sync without a token).
+pub const SYNC_NEEDS_NO_TOKEN: &str = "Sync needs no GitHub token (one is optional).";
 
 /// What to do before the window toolkit starts, from the command line and whether a display exists.
 /// `Some((exit_code, text))`: print `text` (stdout for 0, stderr otherwise) and exit. `None`: open the window.
@@ -37,7 +41,7 @@ fn early_exit(args: &[String], has_display: bool) -> Option<(i32, String)> {
     }
     if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
         return Some((0, format!(
-            "{name} {version}\n\nUsage: {name} [--target penguinscreen2 --textures-dir DIR --ref TAG [--pack-base NAME]] [--diagnose-open [URL]] [--help] [--version]\n\nOpens a window; it needs a graphical session."
+            "{name} {version}\n\nUsage: {name} [--target penguinscreen2 --textures-dir DIR --ref TAG [--pack-base NAME]] [--headless install|sync [--no-self-update]] [--diagnose-open [URL]] [--help] [--version]\n\nOpens a window; it needs a graphical session. With --headless it opens none.\n{SYNC_NEEDS_NO_TOKEN}\n{}", commands::headless::HEADLESS_MARK
         )));
     }
     if !has_display {
@@ -54,6 +58,26 @@ pub fn run() {
 
     // Windows: git must accept the pack's paths past 260 characters (install.rs, long_paths_env).
     commands::install::enable_git_long_paths();
+
+    // A newer copy of this downloader, taken by an earlier headless run, runs instead (self_update.rs).
+    if let Some(code) = commands::self_update::hop() {
+        std::process::exit(code);
+    }
+
+    // `--headless install|sync`: no window, so before anything that needs one (headless.rs).
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(job) = commands::headless::job_in(&args) {
+            let code = match job {
+                Ok(job) => commands::headless::run(job, &args),
+                Err(e) => {
+                    eprintln!("{e}");
+                    2
+                }
+            };
+            std::process::exit(code);
+        }
+    }
 
     // A launcher may name the install target on the command line (see pack_target.rs).
     commands::pack_target::read_launch_request();
@@ -121,6 +145,7 @@ pub fn run() {
             set_initial_setup_done,
             set_github_token,
             set_sync_disclaimer_acknowledged,
+            set_self_update,
             // Sync
             get_latest_commit,
             run_sync,
@@ -163,6 +188,19 @@ mod early_exit_tests {
         assert!(t.contains(env!("CARGO_PKG_VERSION")));
         assert_eq!(early_exit(&a(&["x", "--help"]), false).unwrap().0, 0);
         assert_eq!(early_exit(&a(&["x", "-h"]), true).unwrap().0, 0);
+    }
+
+    #[test]
+    fn help_says_it_runs_without_a_window() {
+        let (_, t) = early_exit(&a(&["x", "--help"]), false).unwrap();
+        assert!(t.contains(crate::commands::headless::HEADLESS_MARK), "{t}");
+    }
+
+    #[test]
+    fn help_says_sync_needs_no_token() {
+        let (_, t) = early_exit(&a(&["x", "--help"]), false).unwrap();
+        assert!(t.contains(super::SYNC_NEEDS_NO_TOKEN), "{t}");
+        assert!(t.contains("--target penguinscreen2"), "the launcher's older mark stays: {t}");
     }
 
     #[test]

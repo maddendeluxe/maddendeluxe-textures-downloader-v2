@@ -6,7 +6,8 @@ use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use tauri::{Emitter, Window};
+use tauri::Window;
+use super::report::Reporter;
 
 /// GitHub tree entry from API response
 #[derive(Debug, Deserialize, Clone)]
@@ -46,7 +47,20 @@ struct CommitAuthor {
 /// GitHub compare response
 #[derive(Debug, Deserialize)]
 struct CompareResponse {
+    /// `ahead`, `identical`, `behind` or `diverged`: where head stands from base.
+    #[serde(default)]
+    status: Option<String>,
     files: Option<Vec<CompareFile>>,
+}
+
+/// Whether the compare API's file list is the change from the installed commit to the target: only
+/// when the target is that commit or newer (`identical`, `ahead`). For an older target (`behind`) or
+/// one on another line (`diverged`) GitHub lists the files changed since the two commits' merge base,
+/// which for an older target is empty, so an incremental sync would change nothing and still
+/// rename the pack folder for the target. A
+/// status GitHub does not give is treated the same way: a full sync compares every file.
+pub fn incremental_applies(status: Option<&str>) -> bool {
+    matches!(status, Some("ahead") | Some("identical"))
 }
 
 /// File entry in compare response
@@ -251,6 +265,18 @@ fn remove_emptied_folders(slus_path: &Path, removed_file: &Path) -> u32 {
     removed
 }
 
+/// Whether a sync leaves this repository path alone. `mods` is set for the PenguinScreen2 layout
+/// ([`Layout::syncs_mods`]): there a path under `MODS/` is synced like the rest of the pack (the team's
+/// mod files sit in folders named `user-customs`), its hidden names excepted. Every other path, and
+/// every path in the PCSX2 layout, keeps [`should_skip_path`]; so the pack folder's `user-customs`, where
+/// the launcher copies a turned-on mod and the player keeps their own textures, is never touched.
+fn sync_skips(mods: bool, path: &str) -> bool {
+    if mods && path.starts_with("MODS/") {
+        return path.split('/').any(|c| c.starts_with('.'));
+    }
+    should_skip_path(path)
+}
+
 /// Check if a path should be skipped (user-customs folder, JSGME, MODS, or hidden files)
 fn should_skip_path(path: &str) -> bool {
     // Skip user-customs folder
@@ -375,11 +401,12 @@ fn select_files_to_delete(
     remote_files: &HashMap<String, String>,
     ownership: &PackOwnership,
     drop_disabled_if_enabled_present: bool,
+    mods: bool,
 ) -> Vec<String> {
     let mut files_to_delete: Vec<String> = Vec::new();
 
     for local_path in local_files.keys() {
-        if should_skip_path(local_path) {
+        if sync_skips(mods, local_path) {
             continue;
         }
 
@@ -415,6 +442,38 @@ fn select_files_to_delete(
     }
 
     files_to_delete
+}
+
+/// The sentence for a GitHub API refusal that is its request limit (403 or 429 with
+/// `x-ratelimit-remaining: 0`), or None for any other refusal. Without a token GitHub allows 60
+/// API requests an hour from one address; `reset` is the header's Unix time when it lifts.
+pub fn rate_limit_sentence(status: u16, remaining: Option<&str>, reset: Option<&str>, now_secs: u64, has_token: bool) -> Option<String> {
+    if !(status == 403 || status == 429) || remaining.map(str::trim) != Some("0") {
+        return None;
+    }
+    let wait = reset
+        .and_then(|r| r.trim().parse::<u64>().ok())
+        .map(|at| at.saturating_sub(now_secs))
+        .map(|secs| match (secs + 59) / 60 {
+            0 | 1 => "about a minute".to_string(),
+            m => format!("about {} minutes", m),
+        })
+        .unwrap_or_else(|| "up to an hour".to_string());
+    Some(if has_token {
+        format!("GitHub's request limit for your token was reached. Try again in {}.", wait)
+    } else {
+        format!(
+            "GitHub's limit of 60 requests an hour without a token was reached. Try again in {}, or add a GitHub token above, which lifts the limit.",
+            wait
+        )
+    })
+}
+
+/// [`rate_limit_sentence`] for a response GitHub refused, read from its headers.
+fn rate_limited(response: &reqwest::Response, token: &Option<String>) -> Option<String> {
+    let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    rate_limit_sentence(response.status().as_u16(), header("x-ratelimit-remaining"), header("x-ratelimit-reset"), now, token.is_some())
 }
 
 /// Build request with optional auth token
@@ -461,6 +520,9 @@ pub async fn list_pack_tags(github_token: Option<String>) -> Result<Vec<String>,
         .await
         .map_err(|e| format!("Failed to fetch the pack's releases: {}", e))?;
     if !response.status().is_success() {
+        if let Some(s) = rate_limited(&response, &github_token) {
+            return Err(s);
+        }
         return Err(format!("GitHub API error: {}", response.status()));
     }
     let tags: Vec<Tag> = response.json().await.map_err(|e| format!("Failed to parse the release list: {}", e))?;
@@ -481,6 +543,9 @@ async fn get_commit_details_with_token(commit_ref: &str, token: &Option<String>)
         .map_err(|e| format!("Failed to fetch commit: {}", e))?;
 
     if !response.status().is_success() {
+        if let Some(s) = rate_limited(&response, token) {
+            return Err(s);
+        }
         return Err(format!(
             "GitHub API error: {} - {}",
             response.status(),
@@ -516,6 +581,9 @@ async fn fetch_tree(client: &Client, tree_sha: &str, recursive: bool, token: &Op
         .map_err(|e| format!("Failed to fetch tree: {}", e))?;
 
     if !response.status().is_success() {
+        if let Some(s) = rate_limited(&response, token) {
+            return Err(s);
+        }
         return Err(format!(
             "GitHub API error: {} - {}",
             response.status(),
@@ -624,7 +692,7 @@ async fn pack_ownership(
     latest_commit: &str,
     last_sync_commit: Option<&str>,
     token: &Option<String>,
-    window: &Window,
+    window: &Reporter,
 ) -> PackOwnership {
     let previous_files = match last_sync_commit {
         Some(last) if last != latest_commit => {
@@ -664,7 +732,7 @@ async fn fetch_changed_files(
     base_sha: &str,
     head_sha: &str,
     token: &Option<String>,
-) -> Result<(Vec<CompareFile>, bool), String> {
+) -> Result<(Vec<CompareFile>, bool, Option<String>), String> {
     let client = Client::new();
     let url = format!(
         "https://api.github.com/repos/{}/{}/compare/{}...{}",
@@ -677,6 +745,9 @@ async fn fetch_changed_files(
         .map_err(|e| format!("Failed to compare commits: {}", e))?;
 
     if !response.status().is_success() {
+        if let Some(s) = rate_limited(&response, token) {
+            return Err(s);
+        }
         return Err(format!(
             "GitHub API error: {} - {}",
             response.status(),
@@ -692,7 +763,7 @@ async fn fetch_changed_files(
     let files = compare.files.unwrap_or_default();
     let is_truncated = files.len() >= GITHUB_COMPARE_FILE_LIMIT;
 
-    Ok((files, is_truncated))
+    Ok((files, is_truncated, compare.status))
 }
 
 /// Build a map of local files (relative_path -> sha)
@@ -713,7 +784,9 @@ fn build_local_file_map_in(layout: &Layout) -> Result<HashMap<String, String>, S
             continue;
         }
         let mut found: HashMap<String, String> = HashMap::new();
-        build_local_file_map_recursive(&root, &root, &mut found)?;
+        let mods = layout.syncs_mods();
+        let skip = |rel: &str| sync_skips(mods, &format!("{}{}", prefix, rel));
+        build_local_file_map_recursive(&root, &root, &mut found, &skip)?;
         for (rel, sha) in found {
             if exclude.map_or(false, |ex| rel == ex || rel.starts_with(&format!("{}/", ex))) {
                 continue;
@@ -722,6 +795,16 @@ fn build_local_file_map_in(layout: &Layout) -> Result<HashMap<String, String>, S
         }
     }
     Ok(file_map)
+}
+
+/// The repository's files a sync manages, counted the way the local count counts them: not
+/// what should_skip_path skips, and not a junk name (`Thumbs.db` and the like), which the local
+/// count never counts even when the pack ships one.
+fn counted_repo_files(remote_files: &HashMap<String, String>, mods: bool) -> usize {
+    remote_files
+        .keys()
+        .filter(|p| !sync_skips(mods, p) && !p.rsplit('/').next().map_or(false, is_junk_file))
+        .count()
 }
 
 /// Count local files quickly (no SHA computation). Only files in folders the pack
@@ -740,7 +823,7 @@ fn count_local_files_in(layout: &Layout, ownership: &PackOwnership) -> Result<us
     let mut count = 0;
     for (root, prefix, exclude) in layout.scan_roots() {
         if root.exists() {
-            count_local_files_recursive(&root, &root, prefix, exclude, ownership, &mut count)?;
+            count_local_files_recursive(&root, &root, prefix, exclude, ownership, layout.syncs_mods(), &mut count)?;
         }
     }
     Ok(count)
@@ -752,6 +835,7 @@ fn count_local_files_recursive(
     prefix: &str,
     exclude: Option<&str>,
     ownership: &PackOwnership,
+    mods: bool,
     count: &mut usize,
 ) -> Result<(), String> {
     let entries = fs::read_dir(current_path)
@@ -769,7 +853,7 @@ fn count_local_files_recursive(
         }
 
         if path.is_dir() {
-            count_local_files_recursive(base_path, &path, prefix, exclude, ownership, count)?;
+            count_local_files_recursive(base_path, &path, prefix, exclude, ownership, mods, count)?;
         } else if path.is_file() {
             let relative_path = path
                 .strip_prefix(base_path)
@@ -784,7 +868,7 @@ fn count_local_files_recursive(
             let relative_path = format!("{}{}", prefix, relative_path);
 
             // Skip user-customs, and anything the pack did not put there
-            if should_skip_path(&relative_path) || !ownership.put_there(&relative_path) {
+            if sync_skips(mods, &relative_path) || !ownership.put_there(&relative_path) {
                 continue;
             }
 
@@ -799,6 +883,7 @@ fn build_local_file_map_recursive(
     base_path: &Path,
     current_path: &Path,
     file_map: &mut HashMap<String, String>,
+    skip: &dyn Fn(&str) -> bool,
 ) -> Result<(), String> {
     let entries = fs::read_dir(current_path)
         .map_err(|e| format!("Failed to read directory: {}", e))?;
@@ -815,7 +900,7 @@ fn build_local_file_map_recursive(
         }
 
         if path.is_dir() {
-            build_local_file_map_recursive(base_path, &path, file_map)?;
+            build_local_file_map_recursive(base_path, &path, file_map, skip)?;
         } else if path.is_file() {
             let relative_path = path
                 .strip_prefix(base_path)
@@ -826,8 +911,8 @@ fn build_local_file_map_recursive(
             // Use forward slashes for consistency
             let relative_path = relative_path.replace('\\', "/");
 
-            // Skip user-customs
-            if should_skip_path(&relative_path) {
+            // Skip user-customs (the caller's rule for this root)
+            if skip(&relative_path) {
                 continue;
             }
 
@@ -911,7 +996,7 @@ async fn run_incremental_sync(
     git_ref: &str,
     last_commit: &str,
     token: &Option<String>,
-    window: &Window,
+    window: &Reporter,
 ) -> Result<SyncResult, String> {
     let client = Client::new();
 
@@ -943,7 +1028,16 @@ async fn run_incremental_sync(
     }
 
     // Get changed files
-    let (changed_files, is_truncated) = fetch_changed_files(last_commit, &latest_sha, token).await?;
+    let (changed_files, is_truncated, status) = fetch_changed_files(last_commit, &latest_sha, token).await?;
+
+    // The target is older than the installed commit, or on another line: the list is not the change
+    // from one to the other, so every file is compared instead.
+    if !incremental_applies(status.as_deref()) {
+        return Err(format!(
+            "NOT_NEWER: the release asked for is not newer than the installed textures ({}), falling back to full sync",
+            status.as_deref().unwrap_or("no status")
+        ));
+    }
 
     // If the response is truncated (300+ files), fall back to full sync
     if is_truncated {
@@ -954,7 +1048,7 @@ async fn run_incremental_sync(
     let prefix = format!("{}/", SPARSE_PATH);
     let relevant_files: Vec<CompareFile> = changed_files
         .into_iter()
-        .filter(|f| f.filename.starts_with(&prefix) && !should_skip_path(&f.filename))
+        .filter(|f| f.filename.strip_prefix(&prefix).map_or(false, |rel| !sync_skips(layout.syncs_mods(), rel)))
         .collect();
 
     let total = relevant_files.len() as u32;
@@ -1029,7 +1123,7 @@ async fn run_incremental_sync(
                             }
 
                             // Move the file
-                            fs::rename(&old_local_path, &new_local_path)
+                            super::pack_target::move_entry(&old_local_path, &new_local_path)
                                 .map_err(|e| format!("Failed to rename {}: {}", old_rel_path, e))?;
                             renamed += 1;
 
@@ -1076,7 +1170,7 @@ async fn run_full_sync(
     git_ref: &str,
     last_sync_commit: Option<&str>,
     token: &Option<String>,
-    window: &Window,
+    window: &Reporter,
 ) -> Result<SyncResult, String> {
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
@@ -1089,7 +1183,7 @@ async fn run_full_sync(
     // Fetch GitHub tree
     let (remote_files, commit_sha) = fetch_github_tree(git_ref, token).await?;
     // Count excluding user-customs and hidden files for accurate comparison
-    let remote_count = remote_files.keys().filter(|p| !should_skip_path(p)).count();
+    let remote_count = counted_repo_files(&remote_files, layout.syncs_mods());
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
         stage: "scanning".to_string(),
@@ -1139,7 +1233,7 @@ async fn run_full_sync(
                 total: Some(total_to_compare as u32),
             });
         }
-        if should_skip_path(path) {
+        if sync_skips(layout.syncs_mods(), path) {
             continue;
         }
 
@@ -1176,7 +1270,7 @@ async fn run_full_sync(
 
     // Determine files to delete (files the pack put there that it no longer has)
     let ownership = pack_ownership(&remote_files, &commit_sha, last_sync_commit, token, window).await;
-    let files_to_delete = select_files_to_delete(&local_files, &remote_files, &ownership, true);
+    let files_to_delete = select_files_to_delete(&local_files, &remote_files, &ownership, true, layout.syncs_mods());
 
     let download_count = files_to_download.len() as u32;
     let delete_count = files_to_delete.len() as u32;
@@ -1257,6 +1351,7 @@ pub async fn run_verification_scan(
     pack: Option<PackTarget>,
     window: Window,
 ) -> Result<VerificationResult, String> {
+    let window = Reporter::from(window);
     let (layout, git_ref, last_sync_commit) = resolve_target(&textures_dir, pack.as_ref(), last_sync_commit)?;
     let git_ref = git_ref.as_str();
 
@@ -1271,7 +1366,7 @@ pub async fn run_verification_scan(
     let (remote_files, commit_sha) = fetch_github_tree(git_ref, &github_token).await?;
 
     // Count remote files excluding user-customs and hidden files
-    let remote_file_count = remote_files.keys().filter(|p| !should_skip_path(p)).count();
+    let remote_file_count = counted_repo_files(&remote_files, layout.syncs_mods());
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
         stage: "verifying".to_string(),
@@ -1294,7 +1389,7 @@ pub async fn run_verification_scan(
     let mut files_to_download: Vec<VerificationFile> = Vec::new();
 
     for (repo_path, repo_sha) in &remote_files {
-        if should_skip_path(repo_path) {
+        if sync_skips(layout.syncs_mods(), repo_path) {
             continue;
         }
 
@@ -1342,7 +1437,7 @@ pub async fn run_verification_scan(
 
     // Find files that need to be deleted (files the pack put there that it no longer has)
     let ownership = pack_ownership(&remote_files, &commit_sha, last_sync_commit.as_deref(), &github_token, &window).await;
-    let files_to_delete = select_files_to_delete(&local_files, &remote_files, &ownership, false);
+    let files_to_delete = select_files_to_delete(&local_files, &remote_files, &ownership, false, layout.syncs_mods());
 
     let has_discrepancies = !files_to_download.is_empty() || !files_to_delete.is_empty();
 
@@ -1374,6 +1469,7 @@ pub async fn apply_verification_fixes(
     pack: Option<PackTarget>,
     window: Window,
 ) -> Result<(u32, u32), String> {
+    let window = Reporter::from(window);
     let (layout, git_ref, _) = resolve_target(&textures_dir, pack.as_ref(), None)?;
     let git_ref = git_ref.as_str();
     let _lock = lock_for(&layout, "verification fixes")?;
@@ -1461,14 +1557,27 @@ pub async fn run_sync(
     pack: Option<PackTarget>,
     window: Window,
 ) -> Result<SyncResult, String> {
+    sync_pack(textures_dir, last_sync_commit, github_token, full_sync, pack, &Reporter::from(window)).await
+}
+
+/// The sync the window's Run Sync runs, reporting to `window` (the window, or standard output for
+/// a headless run).
+pub async fn sync_pack(
+    textures_dir: String,
+    last_sync_commit: Option<String>,
+    github_token: Option<String>,
+    full_sync: bool,
+    pack: Option<PackTarget>,
+    window: &Reporter,
+) -> Result<SyncResult, String> {
     let (layout, git_ref, last_sync_commit) = resolve_target(&textures_dir, pack.as_ref(), last_sync_commit)?;
     let git_ref = git_ref.as_str();
     let _lock = lock_for(&layout, "sync")?;
     let mut result = if full_sync || last_sync_commit.is_none() {
-        run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, &window).await?
+        run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, window).await?
     } else {
         // Try incremental sync, fall back to full sync if it fails (e.g., commit not found or too many changes)
-        match run_incremental_sync(&layout, git_ref, last_sync_commit.as_ref().unwrap(), &github_token, &window).await {
+        match run_incremental_sync(&layout, git_ref, last_sync_commit.as_ref().unwrap(), &github_token, window).await {
             Ok(r) => r,
             Err(e) if e.contains("404") || e.contains("Not Found") => {
                 let _ = window.emit("sync-progress", SyncProgressPayload {
@@ -1477,7 +1586,16 @@ pub async fn run_sync(
                     current: None,
                     total: None,
                 });
-                run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, &window).await?
+                run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, window).await?
+            }
+            Err(e) if e.contains("NOT_NEWER") => {
+                let _ = window.emit("sync-progress", SyncProgressPayload {
+                    stage: "fetching".to_string(),
+                    message: "The release asked for is not newer than the textures installed, so every file is compared (full sync)...".to_string(),
+                    current: None,
+                    total: None,
+                });
+                run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, window).await?
             }
             Err(e) if e.contains("TRUNCATED") => {
                 let _ = window.emit("sync-progress", SyncProgressPayload {
@@ -1486,7 +1604,7 @@ pub async fn run_sync(
                     current: None,
                     total: None,
                 });
-                run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, &window).await?
+                run_full_sync(&layout, git_ref, last_sync_commit.as_deref(), &github_token, window).await?
             }
             Err(e) => return Err(e),
         }
@@ -1554,6 +1672,16 @@ pub async fn run_quick_count_check(
     pack: Option<PackTarget>,
     window: Window,
 ) -> Result<QuickCheckResult, String> {
+    quick_count_check(textures_dir, github_token, pack, &Reporter::from(window)).await
+}
+
+/// The file-count check after a sync, reporting to `window`.
+pub async fn quick_count_check(
+    textures_dir: String,
+    github_token: Option<String>,
+    pack: Option<PackTarget>,
+    window: &Reporter,
+) -> Result<QuickCheckResult, String> {
     let (layout, git_ref, _) = resolve_target(&textures_dir, pack.as_ref(), None)?;
     let git_ref = git_ref.as_str();
 
@@ -1566,7 +1694,7 @@ pub async fn run_quick_count_check(
 
     // Fetch remote tree and count (excluding user-customs)
     let (remote_files, _) = fetch_github_tree(git_ref, &github_token).await?;
-    let remote_count = remote_files.keys().filter(|p| !should_skip_path(p)).count();
+    let remote_count = counted_repo_files(&remote_files, layout.syncs_mods());
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
         stage: "counting".to_string(),
@@ -1603,6 +1731,7 @@ pub async fn analyze_full_sync(
     pack: Option<PackTarget>,
     window: Window,
 ) -> Result<SyncAnalysis, String> {
+    let window = Reporter::from(window);
     let (layout, git_ref, last_sync_commit) = resolve_target(&textures_dir, pack.as_ref(), last_sync_commit)?;
     let git_ref = git_ref.as_str();
 
@@ -1615,7 +1744,7 @@ pub async fn analyze_full_sync(
 
     // Fetch GitHub tree
     let (remote_files, commit_sha) = fetch_github_tree(git_ref, &github_token).await?;
-    let remote_count = remote_files.keys().filter(|p| !should_skip_path(p)).count();
+    let remote_count = counted_repo_files(&remote_files, layout.syncs_mods());
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
         stage: "scanning".to_string(),
@@ -1666,7 +1795,7 @@ pub async fn analyze_full_sync(
             });
         }
 
-        if should_skip_path(path) {
+        if sync_skips(layout.syncs_mods(), path) {
             continue;
         }
 
@@ -1703,7 +1832,7 @@ pub async fn analyze_full_sync(
 
     // Determine files to delete (files the pack put there that it no longer has)
     let ownership = pack_ownership(&remote_files, &commit_sha, last_sync_commit.as_deref(), &github_token, &window).await;
-    let files_to_delete = select_files_to_delete(&local_files, &remote_files, &ownership, true);
+    let files_to_delete = select_files_to_delete(&local_files, &remote_files, &ownership, true, layout.syncs_mods());
 
     let _ = window.emit("sync-progress", SyncProgressPayload {
         stage: "analysis_complete".to_string(),
@@ -1735,6 +1864,7 @@ pub async fn execute_analyzed_sync(
     pack: Option<PackTarget>,
     window: Window,
 ) -> Result<SyncResult, String> {
+    let window = Reporter::from(window);
     let (layout, git_ref, _) = resolve_target(&textures_dir, pack.as_ref(), None)?;
     let git_ref = git_ref.as_str();
     let _lock = lock_for(&layout, "sync")?;
@@ -1867,6 +1997,33 @@ async fn finish_pack_sync(layout: &Layout, git_ref: &str, commit_sha: &str, toke
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_incremental_sync_runs_only_toward_a_newer_or_the_same_commit() {
+        // An older target is "behind": GitHub lists no files, so an incremental sync would change
+        // nothing while renaming the pack for the older release.
+        assert!(super::incremental_applies(Some("ahead")));
+        assert!(super::incremental_applies(Some("identical")));
+        assert!(!super::incremental_applies(Some("behind")), "an older target must compare every file");
+        assert!(!super::incremental_applies(Some("diverged")));
+        assert!(!super::incremental_applies(None), "no status from GitHub: compare every file");
+        let answer: super::CompareResponse = serde_json::from_str(r#"{"status":"behind","files":[]}"#).unwrap();
+        assert_eq!(answer.status.as_deref(), Some("behind"));
+    }
+
+    #[test]
+    fn the_request_limit_is_said_plainly_with_when_to_try_again() {
+        let none = super::rate_limit_sentence(403, Some("0"), Some("1000600"), 1000000, false).unwrap();
+        assert!(none.contains("60 requests an hour without a token") && none.contains("about 10 minutes"), "{none}");
+        let with = super::rate_limit_sentence(429, Some("0"), Some("1000030"), 1000000, true).unwrap();
+        assert!(with.contains("for your token") && with.contains("about a minute"), "{with}");
+        let unknown = super::rate_limit_sentence(403, Some("0"), None, 1000000, false).unwrap();
+        assert!(unknown.contains("up to an hour"), "{unknown}");
+        // Any other refusal keeps the existing message.
+        assert_eq!(super::rate_limit_sentence(403, Some("12"), Some("1000600"), 1000000, false), None);
+        assert_eq!(super::rate_limit_sentence(404, Some("0"), Some("1000600"), 1000000, false), None);
+        assert_eq!(super::rate_limit_sentence(500, None, None, 1000000, false), None);
+    }
+
     use super::*;
     use std::collections::BTreeSet;
 
@@ -1936,7 +2093,7 @@ mod tests {
 
     fn full_sync_deletions(local: &HashMap<String, String>, now: &HashMap<String, String>, before: &HashMap<String, String>, drop_disabled: bool) -> Vec<String> {
         let ownership = PackOwnership::new(now, Some(before.keys().cloned().collect()));
-        select_files_to_delete(local, now, &ownership, drop_disabled)
+        select_files_to_delete(local, now, &ownership, drop_disabled, false)
     }
 
     fn cleanup_after_sync(slus: &Path, deleted: &[String]) {
@@ -2003,10 +2160,32 @@ mod tests {
             fs::remove_file(slus.join(rel)).unwrap();
         }
         let now = tree(PACK_NOW);
-        let remote_count = now.keys().filter(|p| !should_skip_path(p)).count();
+        let remote_count = counted_repo_files(&now, false);
         let local_count = count_for_quick_check(&textures, &now);
         println!("count: local {} remote {}", local_count, remote_count);
         assert_eq!(local_count, remote_count, "files the pack never owned make the count disagree and prompt a full sync");
+        let _ = fs::remove_dir_all(&textures);
+    }
+
+    #[test]
+    fn quick_count_agrees_when_the_pack_ships_a_junk_named_file() {
+        // The Madden 09 Deluxe pack ships replacements/portraits/sept 26 portraits/Thumbs.db: after a
+        // sync it is on disk, the local count skips its name, so the repository count must too.
+        let (textures, slus) = fixture("junk");
+        for rel in PACK_BEFORE_ONLY {
+            fs::remove_file(slus.join(rel)).unwrap();
+        }
+        let shipped = "replacements/portraits/sept 26 portraits/Thumbs.db";
+        fs::create_dir_all(slus.join(shipped).parent().unwrap()).unwrap();
+        fs::write(slus.join(shipped), shipped).unwrap();
+        let mut paths: Vec<&str> = PACK_NOW.to_vec();
+        paths.push(shipped);
+        let now = tree(&paths);
+        let local_count = count_for_quick_check(&textures, &now);
+        let remote_count = counted_repo_files(&now, false);
+        println!("junk: local {} remote {}", local_count, remote_count);
+        assert_eq!(local_count, remote_count, "a junk-named file the pack ships makes every sync report a count mismatch");
+        assert!(remote_count > 0);
         let _ = fs::remove_dir_all(&textures);
     }
 
@@ -2030,7 +2209,7 @@ mod tests {
         let local = build_local_file_map(&textures).unwrap();
         let now = tree(PACK_NOW);
         let ownership = PackOwnership::new(&now, None);
-        let deletions = sorted(select_files_to_delete(&local, &now, &ownership, true));
+        let deletions = sorted(select_files_to_delete(&local, &now, &ownership, true, false));
         assert_eq!(deletions, vec!["replacements/teams/stale.png".to_string()]);
         let _ = fs::remove_dir_all(&textures);
     }
@@ -2104,7 +2283,8 @@ mod tests {
         let (textures, _slus) = ps2_fixture("scan");
         let local = build_local_file_map_in(&ps2_layout(&textures)).unwrap();
         let keys: BTreeSet<String> = local.keys().cloned().collect();
-        let want: BTreeSet<String> = ["replacements/teams/a.png", "replacements/teams/stale.png", "alternates/c.png"]
+        // MODS/ is the pack's too in this layout (2026-12-22): its mod files are synced.
+        let want: BTreeSet<String> = ["replacements/teams/a.png", "replacements/teams/stale.png", "alternates/c.png", "MODS/m/replacements/x.png"]
             .iter().map(|s| s.to_string()).collect();
         assert_eq!(keys, want, "the scan must see this pack's files under the repository's own paths, and nothing else");
         let _ = fs::remove_dir_all(&textures);
@@ -2116,7 +2296,7 @@ mod tests {
         let layout = ps2_layout(&textures);
         let local = build_local_file_map_in(&layout).unwrap();
         let now = tree(&["replacements/teams/a.png", "alternates/c.png", "JSGME README.txt", "MODS/m/replacements/x.png"]);
-        let deletions = sorted(select_files_to_delete(&local, &now, &PackOwnership::new(&now, None), true));
+        let deletions = sorted(select_files_to_delete(&local, &now, &PackOwnership::new(&now, None), true, layout.syncs_mods()));
         assert_eq!(deletions, vec!["replacements/teams/stale.png".to_string()]);
         for rel in &deletions {
             let path = layout.local_path(rel);
@@ -2132,8 +2312,57 @@ mod tests {
         assert_eq!(layout.local_path("replacements/teams/new.png"), slus.join("replacements").join(PS2_FOLDER).join("teams/new.png"));
         assert_eq!(layout.local_path("alternates/new.png"), slus.join(PS2_BASE).join("alternates/new.png"));
         // The quick count agrees with the repository once the stale file is gone.
-        let remote_count = now.keys().filter(|p| !should_skip_path(p)).count();
+        let remote_count = counted_repo_files(&now, layout.syncs_mods());
         assert_eq!(count_local_files_in(&layout, &PackOwnership::new(&now, None)).unwrap(), remote_count);
+        let _ = fs::remove_dir_all(&textures);
+    }
+
+    #[test]
+    fn mods_are_synced_only_in_the_penguinscreen2_layout() {
+        let team = "MODS/Xbox Controls/replacements/- 1 2 user-customs/-1 XBOX/a.png";
+        assert!(!sync_skips(true, team), "the PenguinScreen2 layout must sync the team's mod files");
+        assert!(sync_skips(false, team), "the PCSX2 layout leaves MODS/ to JSGME");
+        assert!(sync_skips(true, "MODS/Xbox Controls/.notes"), "hidden names under MODS/ stay out");
+        assert!(sync_skips(true, "replacements/- 1 2 user-customs/u.png"), "the pack folder's user-customs is never synced");
+        assert!(sync_skips(true, "replacements/MODS/x.png"), "only a top-level MODS/ is the pack's mods");
+        assert!(!sync_skips(true, "alternates/c.png"));
+    }
+
+    #[test]
+    fn penguinscreen2_sync_keeps_the_packs_mods_current() {
+        // The team's mod files sit under MODS/<mod>/replacements/- 1 2 user-customs/. In the PenguinScreen2
+        // layout a sync scans, prunes and counts them like the rest of the pack; a player's own mod folder
+        // is never removed, and the pack folder's user-customs stays out.
+        let (textures, slus) = ps2_fixture("mods");
+        let layout = ps2_layout(&textures);
+        let m = "MODS/Xbox Controls/replacements/- 1 2 user-customs/-1 XBOX";
+        let (keep, old, new, mine) = (format!("{m}/keep.png"), format!("{m}/old.png"), format!("{m}/new.png"), "MODS/My Mod/replacements/mine.png".to_string());
+        for rel in [&keep, &old, &mine] {
+            let p = slus.join(PS2_BASE).join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, rel.as_str()).unwrap();
+        }
+        let local = build_local_file_map_in(&layout).unwrap();
+        for seen in [&keep, &old, &mine] {
+            assert!(local.contains_key(seen.as_str()), "the scan does not see {}", seen);
+        }
+        assert!(!local.keys().any(|k| k.ends_with("- 1 2 user-customs/u.png")), "the pack folder's user-customs must stay out");
+        let now = tree(&["replacements/teams/a.png", "alternates/c.png", "MODS/m/replacements/x.png", keep.as_str(), new.as_str()]);
+        assert_eq!(counted_repo_files(&now, true), 5);
+        assert_eq!(counted_repo_files(&now, false), 2);
+        let deletions = sorted(select_files_to_delete(&local, &now, &PackOwnership::new(&now, None), true, layout.syncs_mods()));
+        assert_eq!(deletions, sorted(vec!["replacements/teams/stale.png".to_string(), old.clone()]), "a sync prunes the pack's own old mod file and nothing of the player's");
+        for rel in &deletions {
+            let path = layout.local_path(rel);
+            fs::remove_file(&path).unwrap();
+            remove_emptied_folders(&layout.root_for(rel), &path);
+        }
+        // A new mod file lands in the side folder's MODS/.
+        assert_eq!(layout.local_path(&new), slus.join(PS2_BASE).join(&new));
+        fs::write(layout.local_path(&new), new.as_str()).unwrap();
+        assert!(slus.join(PS2_BASE).join(&mine).is_file(), "the player's own mod was removed");
+        assert!(slus.join("replacements").join(PS2_FOLDER).join("- 1 2 user-customs/u.png").is_file());
+        assert_eq!(count_local_files_in(&layout, &PackOwnership::new(&now, None)).unwrap(), counted_repo_files(&now, true));
         let _ = fs::remove_dir_all(&textures);
     }
 
@@ -2157,7 +2386,7 @@ mod tests {
         // The old target through the new layout reads exactly what the old scan read.
         let (textures, slus) = fixture("pcsx2-same");
         let mut old = HashMap::new();
-        build_local_file_map_recursive(&slus, &slus, &mut old).unwrap();
+        build_local_file_map_recursive(&slus, &slus, &mut old, &should_skip_path).unwrap();
         let new = build_local_file_map_in(&Layout::resolve(&textures, None).unwrap()).unwrap();
         assert_eq!(new, old);
         assert!(!new.is_empty());

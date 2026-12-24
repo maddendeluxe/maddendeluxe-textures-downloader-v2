@@ -45,7 +45,7 @@ function SyncWarningDialog({
                 These files exist locally but are different than the mod's files.
                 If these are custom textures, be sure to have a backup or copy them to the
                 <code className="mx-1 px-1 bg-zinc-700 rounded">user-customs</code>
-                folder now before proceeding. The sync will replace them with the mod-default files.
+                folder inside replacements now before proceeding. The sync will replace them with the mod-default files.
               </p>
               <div className="bg-zinc-900 border border-zinc-700 rounded p-2 max-h-60 overflow-y-auto">
                 <ul className="text-xs text-zinc-300 font-mono space-y-0.5">
@@ -70,7 +70,7 @@ function SyncWarningDialog({
                 These files exist locally but are not in the mod repository.
                 If these are custom textures, copy them to the
                 <code className="mx-1 px-1 bg-zinc-700 rounded">user-customs</code>
-                folder now before proceeding. The sync will delete these files.
+                folder inside replacements now before proceeding. The sync will delete these files.
               </p>
               <div className="bg-zinc-900 border border-zinc-700 rounded p-2 max-h-60 overflow-y-auto">
                 <ul className="text-xs text-zinc-300 font-mono space-y-0.5">

@@ -33,7 +33,7 @@
 //! applying mods, for example): whoever creates it first (create-new, so only one can) holds
 //! it, writes `{"holder": "<name>", "pid": <pid>}` into it, and removes it when done. The
 //! downloader never starts while someone else holds it. A lock whose holder process is gone
-//! (checked on Linux) is taken over.
+//! (checked on Linux and Windows) is taken over.
 
 use crate::config::{REPO_NAME, SLUS_FOLDER};
 use chrono::Local;
@@ -84,7 +84,7 @@ const RESERVED_BASES: &[&str] = &["replacements", "dumps"];
 pub struct PackTarget {
     /// The pack's base name; the folder is `<base>--v<version>`.
     pub base: String,
-    /// A release tag of the pack repository, or a branch (`main`).
+    /// A release tag of the pack repository, a branch (`main`), or a commit.
     pub git_ref: String,
 }
 
@@ -123,11 +123,21 @@ pub fn default_base() -> String {
     slug(REPO_NAME).replace('.', "-")
 }
 
+/// Whether a ref is a commit id (7 to 40 hex digits) rather than a tag or a branch. A launcher
+/// may ask for the commit a game version's textures went in at, since a release tag can be cut
+/// before its textures are pushed.
+pub fn is_commit_ref(git_ref: &str) -> bool {
+    (7..=40).contains(&git_ref.len()) && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// The base for a release tag: the repository's base and the tag's version number with its
 /// dots as dashes (`v0.6.1-beta` and `v0.6.1-beta-alphafix` -> `madden09deluxe-0-6-1`), the name
-/// a PenguinScreen2 profile asks for. None for `main` and for a tag that is not a version number:
-/// which game version that pack is for cannot be read from its name.
+/// a PenguinScreen2 profile asks for. None for `main`, for a commit, and for a tag that is not a
+/// version number: which game version that pack is for cannot be read from its name.
 pub fn base_for_ref(git_ref: &str) -> Option<String> {
+    if is_commit_ref(git_ref) {
+        return None;
+    }
     let name = git_ref.strip_prefix('v').or_else(|| git_ref.strip_prefix('V')).unwrap_or(git_ref);
     let number = rule(r"^[0-9]+(?:\.[0-9]+)*").find(name)?.as_str();
     Some(format!("{}-{}", default_base(), number.replace('.', "-")))
@@ -155,17 +165,19 @@ pub fn validate_base(base: &str) -> Result<(), String> {
 
 /// The version part of the pack folder's name for a ref at a commit.
 pub fn pack_version(git_ref: &str, commit_sha: &str, commit_date: &str) -> String {
+    let commit = is_commit_ref(git_ref);
     let name = git_ref.strip_prefix('v').or_else(|| git_ref.strip_prefix('V')).unwrap_or(git_ref);
     let named = slug(name);
-    if named.starts_with(|c: char| c.is_ascii_digit()) {
+    if !commit && named.starts_with(|c: char| c.is_ascii_digit()) {
         return named;
     }
-    // A branch, or a tag that is not a version number: the commit's date and short id.
+    // A branch, a commit, or a tag that is not a version number: the commit's date and short id
+    // (a commit adds nothing after them: its id is already there).
     let date: String = commit_date.chars().filter(|c| c.is_ascii_digit()).take(8).collect();
     let date = if date.len() == 8 { date } else { "0".to_string() };
     let short: String = commit_sha.to_lowercase().chars().filter(|c| c.is_ascii_hexdigit()).take(7).collect();
     let mut version = format!("{}-{}", date, short);
-    let tail = slug(git_ref);
+    let tail = if commit { String::new() } else { slug(git_ref) };
     if !tail.is_empty() {
         version.push('-');
         version.push_str(&tail);
@@ -247,6 +259,13 @@ impl Layout {
             Layout::Slus { .. } => None,
             Layout::Pack { slus, folder, .. } => Some(slus.join(REPLACEMENTS).join(folder)),
         }
+    }
+
+    /// Whether a sync keeps the pack's `MODS/` current: the PenguinScreen2 target, where the launcher
+    /// only reads `<base>/MODS/` (a turned-on mod is copied into the pack folder). The PCSX2 target
+    /// leaves `MODS/` to JSGME.
+    pub fn syncs_mods(&self) -> bool {
+        matches!(self, Layout::Pack { .. })
     }
 
     /// Where the pack's other files live (MODS/, alternates/, JSGME).
@@ -357,7 +376,7 @@ pub fn place_pack(checkout: &Path, slus: &Path, base: &str, folder: &str, marker
     // runs is never in it, so a launcher never deletes it as the team's.
     let pack_record = pack_folder_manifest(&source, marker)?;
     fs::create_dir_all(&replacements).map_err(|e| format!("Failed to create {}: {}", replacements.display(), e))?;
-    fs::rename(&source, &dest).map_err(|e| format!("Failed to move the textures into {}: {}", dest.display(), e))?;
+    move_entry(&source, &dest).map_err(|e| format!("Failed to move the textures into {}: {}", dest.display(), e))?;
     // (where it is now, where it came from), for the undo.
     let mut placed: Vec<(PathBuf, PathBuf)> = vec![(dest.clone(), source.clone())];
     let result = place_extras(checkout, &extras, &mut placed).and_then(|()| {
@@ -376,8 +395,13 @@ fn place_extras(checkout: &Path, extras: &Path, placed: &mut Vec<(PathBuf, PathB
     fs::create_dir_all(extras).map_err(|e| format!("Failed to create {}: {}", extras.display(), e))?;
     let entries = fs::read_dir(checkout).map_err(|e| format!("Failed to read the download: {}", e))?;
     for entry in entries.filter_map(|e| e.ok()) {
+        // What a copy to another drive could not remove of its source stays in the download.
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') && name.ends_with(LEFTOVER_SUFFIX) {
+            continue;
+        }
         let to = extras.join(entry.file_name());
-        fs::rename(entry.path(), &to).map_err(|e| format!("Failed to move {}: {}", to.display(), e))?;
+        move_entry(&entry.path(), &to).map_err(|e| format!("Failed to move {}: {}", to.display(), e))?;
         placed.push((to, entry.path()));
     }
     Ok(())
@@ -388,7 +412,7 @@ fn place_extras(checkout: &Path, extras: &Path, placed: &mut Vec<(PathBuf, PathB
 /// side folder this install created, if that leaves it empty.
 fn undo_place(extras: &Path, placed: &[(PathBuf, PathBuf)]) {
     for (now, from) in placed.iter().rev() {
-        if fs::rename(now, from).is_err() {
+        if move_entry(now, from).is_err() {
             let kind = fs::symlink_metadata(now).map(|m| m.is_dir()).unwrap_or(false);
             let gone = if kind { fs::remove_dir_all(now) } else { fs::remove_file(now) };
             if let Err(e) = gone {
@@ -403,6 +427,124 @@ fn undo_place(extras: &Path, placed: &[(PathBuf, PathBuf)]) {
     if let Err(e) = fs::remove_dir(extras) {
         super::debug_log::log_line("install", &format!("undo: {} left in place: {}", extras.display(), e));
     }
+}
+
+// --- moving across drives -------------------------------------------------------------
+
+/// The end of the hidden name a copy to another drive has until it is checked.
+pub const COPY_SUFFIX: &str = ".downloader-copy";
+/// The end of the hidden name a source gets when it was copied but could not be removed.
+pub const LEFTOVER_SUFFIX: &str = ".downloader-leftover";
+
+/// Whether the system refused a rename because the two paths are on different drives
+/// (error 18 on Linux and macOS, 17 on Windows).
+fn crosses_drives(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(if cfg!(windows) { 17 } else { 18 })
+}
+
+/// Move a file or a folder: a rename where the system allows one. Where it refuses because
+/// `to` is on another drive (the pack folder is a link or a junction to one), the entry is
+/// copied beside `to` under a hidden name, every file's size is checked, the copy is put in
+/// place by a rename on that drive, and the source is removed. If the copy or its check
+/// fails, the partial copy is removed and the source is left as it was. Once the copy is in
+/// place the move has succeeded: a source that then cannot be removed is given a hidden name,
+/// so that nothing takes it for the entry, and logged.
+pub fn move_entry(from: &Path, to: &Path) -> std::io::Result<()> {
+    move_entry_with(&|a, b| fs::rename(a, b), from, to)
+}
+
+/// [`move_entry`] with its first rename handed in, so a test can answer "another drive".
+pub(crate) fn move_entry_with(
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    from: &Path,
+    to: &Path,
+) -> std::io::Result<()> {
+    match rename(from, to) {
+        Err(e) if crosses_drives(&e) => copy_across(from, to),
+        other => other,
+    }
+}
+
+fn copy_across(from: &Path, to: &Path) -> std::io::Result<()> {
+    let failed = |m: String| std::io::Error::new(std::io::ErrorKind::Other, m);
+    let (Some(parent), Some(name)) = (to.parent(), to.file_name()) else {
+        return Err(failed(format!("{} has no folder to copy into", to.display())));
+    };
+    let staged = parent.join(format!(".{}{}", name.to_string_lossy(), COPY_SUFFIX));
+    // An earlier copy that never finished.
+    remove_entry(&staged)?;
+    if let Err(e) = copy_tree(from, &staged).and_then(|()| same_sizes(from, &staged)) {
+        let _ = remove_entry(&staged);
+        return Err(failed(format!(
+            "{} and {} are on different drives, and the copy between them failed: {}",
+            from.display(),
+            parent.display(),
+            e
+        )));
+    }
+    if let Err(e) = fs::rename(&staged, to) {
+        let _ = remove_entry(&staged);
+        return Err(e);
+    }
+    if let Err(e) = remove_entry(from) {
+        let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let hidden = from.with_file_name(format!(".{}{}", name, LEFTOVER_SUFFIX));
+        let set_aside = if fs::rename(from, &hidden).is_ok() { format!("; it is now {}", hidden.display()) } else { String::new() };
+        super::debug_log::log_line(
+            "install",
+            &format!("moved to {}, but the source {} could not be removed ({}){}", to.display(), from.display(), e, set_aside),
+        );
+    }
+    Ok(())
+}
+
+/// Remove a file, a link or a folder with everything in it; nothing there is not an error.
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    if meta.is_dir() {
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else if meta.is_file() {
+        fs::copy(from, to).map(|_| ())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("{} is a link, which is not copied to another drive", from.display()),
+        ))
+    }
+}
+
+/// Every file under `from` is under `copy` with the same size.
+fn same_sizes(from: &Path, copy: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    if meta.is_dir() {
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            same_sizes(&entry.path(), &copy.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    let copied = fs::symlink_metadata(copy)?;
+    if !copied.is_file() || copied.len() != meta.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("{} is not complete in the copy", from.display()),
+        ));
+    }
+    Ok(())
 }
 
 /// One file the install put in the side folder.
@@ -609,11 +751,11 @@ pub fn backup_pack(textures_dir: &Path, base: &str) -> Result<String, String> {
     let backup_repl = backup.join(REPLACEMENTS);
     fs::create_dir_all(&backup_repl).map_err(|e| format!("Failed to create {}: {}", backup.display(), e))?;
     for folder in find_pack_folders(&slus.join(REPLACEMENTS), base) {
-        fs::rename(slus.join(REPLACEMENTS).join(&folder), backup_repl.join(&folder))
+        move_entry(&slus.join(REPLACEMENTS).join(&folder), &backup_repl.join(&folder))
             .map_err(|e| format!("Failed to back up {}: {}", folder, e))?;
     }
     if slus.join(base).exists() {
-        fs::rename(slus.join(base), backup.join(base)).map_err(|e| format!("Failed to back up {}: {}", base, e))?;
+        move_entry(&slus.join(base), &backup.join(base)).map_err(|e| format!("Failed to back up {}: {}", base, e))?;
     }
     Ok(name)
 }
@@ -627,6 +769,7 @@ pub fn delete_pack(textures_dir: &Path, base: &str) -> Result<(), String> {
     if slus.join(base).exists() {
         fs::remove_dir_all(slus.join(base)).map_err(|e| format!("Failed to delete {}: {}", base, e))?;
     }
+    super::pack_fetch::remove_staging(&slus, base);
     Ok(())
 }
 
@@ -651,15 +794,76 @@ impl Drop for PackLock {
 struct LockHolder {
     holder: Option<String>,
     pid: Option<u32>,
+    #[serde(default)]
+    started: Option<String>,
 }
 
-/// Whether the process that wrote this lock is known to be gone.
-fn holder_is_gone(pid: u32) -> bool {
-    if cfg!(target_os = "linux") {
-        pid != std::process::id() && !Path::new("/proc").join(pid.to_string()).exists()
-    } else {
+/// Whether the process that wrote this lock is known to be gone. Linux: no process has its
+/// number. Windows: no process has its number, or the one that has it has exited, or (Windows
+/// reuses numbers quickly) it started after the lock was written, so it cannot have written it.
+/// Anywhere else, and whenever the answer is not known, the holder counts as running.
+fn holder_is_gone(pid: u32, started: Option<&str>) -> bool {
+    if pid == std::process::id() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = started;
+        return !Path::new("/proc").join(pid.to_string()).exists();
+    }
+    #[cfg(windows)]
+    {
+        return windows_holder_is_gone(pid, started);
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = started;
         false
     }
+}
+
+#[cfg(windows)]
+fn windows_holder_is_gone(pid: u32, started: Option<&str>) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => h,
+        // No process has this number; any other refusal (access denied) means one does.
+        Err(e) => return e.code() == ERROR_INVALID_PARAMETER.to_hresult(),
+    };
+    let mut code = 0u32;
+    let running = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok() && code == STILL_ACTIVE.0 as u32;
+    let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let times = unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }.is_ok();
+    let _ = unsafe { CloseHandle(handle) };
+    if !running {
+        return true;
+    }
+    let ticks = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+    match (times, started.and_then(lock_started_unix_ms)) {
+        (true, Some(lock_ms)) => started_after_lock(filetime_to_unix_ms(ticks), lock_ms),
+        _ => false,
+    }
+}
+
+/// The lock's `started` (RFC 3339) in milliseconds since 1970.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn lock_started_unix_ms(started: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(started.trim()).ok().map(|t| t.timestamp_millis())
+}
+
+/// A Windows FILETIME (100 ns steps since 1601) in milliseconds since 1970.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn filetime_to_unix_ms(ticks: u64) -> i64 {
+    (ticks / 10_000) as i64 - 11_644_473_600_000
+}
+
+/// Whether a process created at `created_ms` started after a lock written at `lock_ms`. The
+/// holder writes its lock after it starts, so such a process did not write it. Two seconds of
+/// slack cover the clocks' coarseness.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn started_after_lock(created_ms: i64, lock_ms: i64) -> bool {
+    created_ms > lock_ms + 2_000
 }
 
 pub fn acquire_lock(slus: &Path, base: &str, purpose: &str) -> Result<PackLock, String> {
@@ -683,8 +887,8 @@ pub fn acquire_lock(slus: &Path, base: &str, purpose: &str) -> Result<PackLock, 
                 let text = fs::read_to_string(&path).unwrap_or_default();
                 let holder: Option<LockHolder> = serde_json::from_str(&text).ok();
                 let name = holder.as_ref().and_then(|h| h.holder.clone()).unwrap_or_else(|| "another program".to_string());
-                match holder.and_then(|h| h.pid) {
-                    Some(pid) if holder_is_gone(pid) => {
+                match holder.as_ref().and_then(|h| h.pid.map(|pid| (pid, h.started.clone()))) {
+                    Some((pid, started)) if holder_is_gone(pid, started.as_deref()) => {
                         let _ = fs::remove_file(&path);
                         continue;
                     }
@@ -761,7 +965,7 @@ pub fn parse_launch_args(args: &[String]) -> Result<Option<LaunchRequest>, Strin
         return Err(format!("Unknown --target '{}' (the only one is penguinscreen2)", target));
     }
     let textures_dir = textures_dir.filter(|d| !d.is_empty()).ok_or("--target penguinscreen2 needs --textures-dir")?;
-    let git_ref = git_ref.filter(|r| !r.is_empty()).ok_or("--target penguinscreen2 needs --ref (a release tag or main)")?;
+    let git_ref = git_ref.filter(|r| !r.is_empty()).ok_or("--target penguinscreen2 needs --ref (a release tag, main, or a commit)")?;
     // No base given: the one the release's version number names (2026-12-12: the repository's
     // own name, `madden09deluxe`, made a folder no PenguinScreen2 profile asks for, so the pack
     // was never loaded).

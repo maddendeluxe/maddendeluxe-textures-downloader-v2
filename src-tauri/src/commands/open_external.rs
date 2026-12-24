@@ -472,6 +472,9 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::{diagnose_all, survey};
+/// For a program this downloader starts in place of itself (self_update.rs).
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{bundle_roots, use_system_environment};
 
 /// Open an http(s) URL in the user's default browser.
 #[tauri::command]

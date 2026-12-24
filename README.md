@@ -39,6 +39,7 @@ Releases: [maddendeluxe-textures-downloader-v2](https://github.com/maddendeluxe/
 - [Using the App](#usage)
   - [First Time Setup](#usage--setup)
   - [Updating and Syncing](#usage--sync)
+  - [Running for a Launcher, and Updating Itself](#usage--headless)
 - [Uninstalling](#uninstalling)
 - [Building the Linux Bundles Yourself](#linux-build)
 - [License](#license)
@@ -52,6 +53,8 @@ For users of a PS2 mod that requires a massive folder of replacement textures, d
 ### Mod Installer <a name="introduction--installer">
 
 The **First Time Setup** uses Git sparse checkout to efficiently download only the texture files you need (not the entire repository). This is faster and more reliable than downloading a massive zip file, which can fail or become corrupted. The installer automatically places textures in the correct location within your emulator's textures folder.
+
+An install for **PenguinScreen2** downloads the pack's files one by one, several at a time, straight onto the drive the texture pack folder is on, and checks every file as it arrives. A texture pack folder that is a link or a junction to another drive (an SD card, a second disk) works, nothing large is written to the drive of the textures folder in that case, and an install that was interrupted continues where it stopped. A drive without room for the pack is refused before anything is downloaded. If GitHub refuses that download, the install uses Git as described above. To use Git from the start, set the environment variable `TEXTURES_DOWNLOADER_INSTALL=git` before starting the app.
 
 <img src="assets/screenshot-install.jpg" alt="Screenshot of first time install screen." width="400">
 
@@ -68,7 +71,7 @@ Both modes will:
 - Rename/move files that were reorganized
 - Delete files that were removed from the project
 - Preserve your disabled textures (dash-prefixed files)
-- Never touch your `user-customs` folder
+- Never touch your `user-customs` folder inside `replacements`
 - Never touch files the mod did not put there, such as the emulator's own `dumps` folder or a texture folder you added yourself
 
 <img src="assets/screenshot-sync.jpg" alt="Screenshot of post-install sync screen." width="400">
@@ -88,6 +91,8 @@ This app is designed with texture customization in mind:
 ### The `user-customs` Folder
 
 Put all of your custom textures in the `user-customs` folder (inside the `replacements` folder). **The app will never modify, update, or delete anything in this folder.** This is the safe place for your personal textures and DLC content.
+
+With the PenguinScreen2 target, Sync also keeps the team's mods in the `MODS` folder up to date (their files sit in folders named `user-customs` too). Keep your own files out of the mod folders there: Sync may replace or remove them.
 
 ### Disabling Default Textures
 
@@ -230,7 +235,7 @@ commit, version and folder.
 ### Updating and Syncing <a name="usage--sync">
 
 1. Select the **Sync** tab
-2. Ensure your GitHub API Token is configured (instructions below)
+2. Optionally, add a GitHub API Token (instructions below)
 3. Choose your sync mode:
    - **Download New Content**: Fast, only downloads changes since last sync (recommended for regular use)
    - **Full Sync**: Compares all files, slower but thorough (use occasionally or when troubleshooting)
@@ -242,9 +247,11 @@ commit, version and folder.
 
 <img src="assets/screenshot-warning.png" alt="Screenshot of file deletion warning." width="400">
 
-#### GitHub API Token (Required for Sync)
+#### GitHub API Token (optional)
 
-A GitHub Personal Access Token is required for the sync features. Here's how to get one:
+Sync works without a token. Without one, GitHub allows 60 requests an hour from your address, and a sync uses a few
+(the texture files themselves are downloaded outside that limit). If the downloader says GitHub's limit was reached,
+wait for the time it names, or add a token, which lifts the limit. Here's how to get one:
 
 1. Create a free Github account, if needed, and generate a "Fine-Grained" API token. Go to Settings > Developer Settings > Personal Access Tokens > Fine-Grained Tokens > [Generate New Token](https://github.com/settings/personal-access-tokens/new?name=Textures+Downloader&description=Token+for+syncing+textures&expires_in=365).
 2. Give it a name (e.g., "PS2 Mod Textures Downloader")
@@ -254,6 +261,23 @@ A GitHub Personal Access Token is required for the sync features. Here's how to 
 6. Paste the token into the app's GitHub API Token field and click Save.
 
 <img src="assets/screenshot-apikey.jpg" alt="Screenshot of github api screen." width="400">
+
+### Running for a Launcher, and Updating Itself <a name="usage--headless"></a>
+
+A launcher can run the downloader with no window: `--headless install` or `--headless sync`, together with the PenguinScreen2 request (`--target penguinscreen2 --textures-dir DIR --ref RELEASE --pack-base NAME`). It prints its progress as one JSON line per message and ends with a `headless-result` line that says whether it worked; the exit code is 0 when it did.
+
+#### Updating itself
+
+In a headless run, the downloader first checks for a newer release of itself:
+
+- **Where it comes from:** this repository's newest release on GitHub. Only the archive for your system and game is taken (`linux-<game>.texturedownloader.zip` or `windows-<game>.texturedownloader.zip`), and only from this repository's release downloads.
+- **What is checked:** the release must be newer than the copy you have. The archive's sha256 must match the sha256 GitHub publishes for it; a release without one is not taken. The archive is unpacked only if every name in it is a plain path inside its folder, with no links. The new copy's sha256 (on Windows, its whole folder's) is recorded and checked again before every use. There is no signature check beyond GitHub's sha256.
+- **If a check fails:** nothing is kept, the progress says why, and the run goes on with the copy you have.
+- **If your system will not start the new copy** (for example Windows Smart App Control, which can block an unsigned program it does not know yet): the run goes on with the copy you have, and that release is not tried again. A newer release is.
+- **Where the copies live:** in the downloader's own data folder, under `self-update` (Linux: `~/.local/share/<app id>/self-update`; Windows: `%LOCALAPPDATA%\<app id>\self-update`). The copy you installed is never changed or moved.
+- **Which copy runs:** a headless run uses the newest checked copy. When you open the downloader with its window, it runs the copy you installed.
+- **Turning it off:** untick *Keep this downloader up to date by itself* at the bottom of the window, or add `--no-self-update` to the command line. Either way no newer release is taken and no newer copy is used.
+- **Going back:** delete the `self-update` folder. The copy you installed is used again.
 
 ---
 

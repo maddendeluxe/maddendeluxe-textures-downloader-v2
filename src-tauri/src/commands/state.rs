@@ -2,7 +2,7 @@ use super::pack_target::PackTarget;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
 
 /// Persistent app state
@@ -24,6 +24,10 @@ pub struct AppState {
     /// PenguinScreen2 target: the pack installed and synced (None: the PCSX2 target)
     #[serde(default)]
     pub pack_target: Option<PackTarget>,
+    /// The player turned off "Keep this downloader up to date by itself" (self_update.rs): no
+    /// newer release is taken, and no newer copy taken before is used. Off by default.
+    #[serde(default)]
+    pub self_update_disabled: bool,
 }
 
 /// Get the path to the state file
@@ -43,28 +47,39 @@ fn get_state_path(app: &AppHandle) -> Result<PathBuf, String> {
 /// Load the app state from disk
 #[tauri::command]
 pub fn load_state(app: AppHandle) -> Result<AppState, String> {
-    let state_path = get_state_path(&app)?;
+    read_state_file(&get_state_path(&app)?)
+}
 
+/// Save the app state to disk
+#[tauri::command]
+pub fn save_state(app: AppHandle, state: AppState) -> Result<(), String> {
+    write_state_file(&get_state_path(&app)?, &state)
+}
+
+/// The state in `state_path`; the default when there is none yet. Also read by a headless run,
+/// which has no app handle (headless.rs).
+pub fn read_state_file(state_path: &Path) -> Result<AppState, String> {
     if !state_path.exists() {
         return Ok(AppState::default());
     }
 
-    let contents = fs::read_to_string(&state_path)
+    let contents = fs::read_to_string(state_path)
         .map_err(|e| format!("Failed to read state file: {}", e))?;
 
     serde_json::from_str(&contents)
         .map_err(|e| format!("Failed to parse state file: {}", e))
 }
 
-/// Save the app state to disk
-#[tauri::command]
-pub fn save_state(app: AppHandle, state: AppState) -> Result<(), String> {
-    let state_path = get_state_path(&app)?;
+/// Write the state to `state_path`, making its folder when it is not there yet.
+pub fn write_state_file(state_path: &Path, state: &AppState) -> Result<(), String> {
+    if let Some(dir) = state_path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("Failed to create app data directory: {}", e))?;
+    }
 
-    let contents = serde_json::to_string_pretty(&state)
+    let contents = serde_json::to_string_pretty(state)
         .map_err(|e| format!("Failed to serialize state: {}", e))?;
 
-    fs::write(&state_path, contents)
+    fs::write(state_path, contents)
         .map_err(|e| format!("Failed to write state file: {}", e))?;
 
     Ok(())
@@ -118,6 +133,14 @@ pub fn set_github_token(app: AppHandle, token: String) -> Result<(), String> {
 pub fn set_sync_disclaimer_acknowledged(app: AppHandle, acknowledged: bool) -> Result<(), String> {
     let mut state = load_state(app.clone())?;
     state.sync_disclaimer_acknowledged = acknowledged;
+    save_state(app, state)
+}
+
+/// The window's "Keep this downloader up to date by itself" setting.
+#[tauri::command]
+pub fn set_self_update(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut state = load_state(app.clone())?;
+    state.self_update_disabled = !enabled;
     save_state(app, state)
 }
 

@@ -10,6 +10,8 @@ interface SyncProgressPayload {
 interface SyncProgressProps {
   messages: SyncProgressPayload[];
   isComplete: boolean;
+  /** The sync stopped with an error: the spinner and the timer stop, and the line says so. */
+  failed?: boolean;
   result?: {
     files_downloaded: number;
     files_deleted: number;
@@ -27,10 +29,12 @@ const STAGE_LABELS: Record<string, string> = {
   deleting: "Removing old files...",
   sync_complete: "Sync finished, verifying...",
   verifying: "Verifying sync...",
+  counting: "Counting files...",
   complete: "Sync complete!",
 };
 
-function SyncProgress({ messages, isComplete, result }: SyncProgressProps) {
+function SyncProgress({ messages, isComplete, failed = false, result }: SyncProgressProps) {
+  const done = isComplete || failed;
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const [elapsedTime, setElapsedTime] = useState(0);
   const startTimeRef = useRef<number>(Date.now());
@@ -42,14 +46,14 @@ function SyncProgress({ messages, isComplete, result }: SyncProgressProps) {
 
   // Track elapsed time
   useEffect(() => {
-    if (isComplete) return;
+    if (done) return;
 
     const interval = setInterval(() => {
       setElapsedTime(Math.floor((Date.now() - startTimeRef.current) / 1000));
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [isComplete]);
+  }, [done]);
 
   const formatTime = (seconds: number) => {
     const mins = Math.floor(seconds / 60);
@@ -59,7 +63,8 @@ function SyncProgress({ messages, isComplete, result }: SyncProgressProps) {
 
   const lastMessage = messages[messages.length - 1];
   const currentStage = lastMessage?.stage || "fetching";
-  const stageLabel = STAGE_LABELS[currentStage] || currentStage;
+  // The file count runs after "complete", so a finished sync says so whatever stage came last.
+  const stageLabel = failed ? "Sync stopped" : isComplete ? STAGE_LABELS.complete : (STAGE_LABELS[currentStage] || currentStage);
 
   // Calculate progress percentage if we have current/total
   const progress = lastMessage?.current && lastMessage?.total
@@ -71,7 +76,7 @@ function SyncProgress({ messages, isComplete, result }: SyncProgressProps) {
       {/* Current stage indicator */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
-          {!isComplete && (
+          {!done && (
             <svg
               className="animate-spin h-4 w-4 text-blue-400"
               xmlns="http://www.w3.org/2000/svg"
@@ -93,12 +98,17 @@ function SyncProgress({ messages, isComplete, result }: SyncProgressProps) {
               />
             </svg>
           )}
-          {isComplete && (
+          {failed && (
+            <svg className="h-4 w-4 text-red-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+            </svg>
+          )}
+          {isComplete && !failed && (
             <svg className="h-4 w-4 text-green-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
             </svg>
           )}
-          <span className={`text-sm font-medium ${isComplete ? "text-green-400" : "text-zinc-200"}`}>
+          <span className={`text-sm font-medium ${failed ? "text-red-400" : isComplete ? "text-green-400" : "text-zinc-200"}`}>
             {stageLabel}
           </span>
         </div>
